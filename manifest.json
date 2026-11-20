@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "riebeklis.cooldown",
+  "name": "Cool Down",
+  "version": "1.0.0",
+  "author": "riebeklis",
+  "license": "MIT",
+  "description": "Cool a hot ASUS Zenbook 14 UM3406KA and save battery from the bar: fan Max, CPU boost and power limit, profiles, display, heavy apps. Works only on that model",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Cool Down",
+    "description": "ASUS Zenbook 14 UM3406KA only: CPU temperature, fan Max, profiles, battery saving",
+    "category": "System",
+    "aliases": ["cooldown", "fan", "cpu", "temp", "thermal", "heat", "boost"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

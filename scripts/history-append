@@ -1,0 +1,126 @@
+#!/usr/bin/python3 -I
+"""Appends one sample to the history CSV.
+
+Usage: history-append <time> <tempC> <socW> <batW> <fanRpm> <batPct> <onBattery>
+
+Row format (one line, comma separated, no header):
+    time,tempC,socW,batW,fanRpm,batPct,onBattery
+  time       unix seconds
+  tempC      whole degrees, -1 = unknown
+  socW       chip watts, -1 = unknown
+  batW       signed battery watts: positive = drawn from the battery,
+             negative = charging, 0 = idle or full, -999 = unknown
+  fanRpm     -1 = unknown
+  batPct     0..100, -1 = unknown
+  onBattery  0 or 1
+
+Every field is checked and written back in a fixed format, so nothing the caller
+passes can reach the file as text. The file lives in
+~/.local/state/omarchy/riebeklis.cooldown/ (directory mode 700, file mode 600).
+It is trimmed to the last 2880 lines (24 h at one row per 30 s) once it holds
+more than 3000 lines. The environment variable COOLDOWN_HISTORY_DIR replaces the
+directory (used by the tests).
+"""
+import fcntl
+import math
+import os
+import sys
+
+KEEP = 2880
+TRIM_AT = 3000
+# One row is about 40 bytes; skip counting lines while the file is clearly small.
+COUNT_ABOVE_BYTES = 2000 * 30
+
+
+def num(text, lo, hi):
+    try:
+        v = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(v) or v < lo or v > hi:
+        return None
+    return v
+
+
+def build_row(args):
+    if len(args) != 7:
+        return None
+    t = num(args[0], 1e9, 4e9)          # 2001 .. 2096
+    temp = num(args[1], -1, 200)
+    soc = num(args[2], -1, 500)
+    bat = num(args[3], -999, 500)
+    fan = num(args[4], -1, 100000)
+    pct = num(args[5], -1, 100)
+    on = args[6]
+    if None in (t, temp, soc, bat, fan, pct) or on not in ("0", "1"):
+        return None
+    return "%d,%d,%.1f,%.1f,%d,%d,%s\n" % (t, round(temp), soc, bat, round(fan), round(pct), on)
+
+
+def state_dir():
+    d = os.environ.get("COOLDOWN_HISTORY_DIR")
+    if not d:
+        d = os.path.join(os.path.expanduser("~"), ".local", "state", "omarchy", "riebeklis.cooldown")
+    return d
+
+
+def ensure_dir(d):
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if os.path.islink(d) or st.st_uid != os.getuid():
+        raise OSError("unsafe directory")
+    if st.st_mode & 0o077:
+        os.chmod(d, 0o700)
+
+
+def trim(path):
+    with open(path, "rb") as f:
+        lines = f.read().splitlines(keepends=True)
+    if len(lines) <= TRIM_AT:
+        return
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.writelines(lines[-KEEP:])
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main():
+    row = build_row(sys.argv[1:])
+    if row is None:
+        sys.stderr.write("history-append: bad arguments\n")
+        return 2
+    d = state_dir()
+    try:
+        ensure_dir(d)
+        path = os.path.join(d, "history.csv")
+        lock_fd = os.open(os.path.join(d, "history.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, row.encode("ascii"))
+                size = os.fstat(fd).st_size
+            finally:
+                os.close(fd)
+            if size > COUNT_ABOVE_BYTES:
+                trim(path)
+        finally:
+            os.close(lock_fd)       # releases the lock
+    except OSError as e:
+        sys.stderr.write("history-append: %s\n" % e)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

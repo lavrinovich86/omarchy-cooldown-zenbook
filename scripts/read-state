@@ -1,0 +1,140 @@
+#!/usr/bin/bash
+# Prints the machine state as key=value lines. Reads sysfs and hyprctl only,
+# needs no root. Usage: read-state lite|full
+#   lite  temperature, fan and CPU only (the cheap poll while the panel is shut)
+#   full  everything, including battery, display, keyboard and saved profiles
+mode=${1:-full}
+
+# This plugin is built for one laptop only: ASUS Zenbook 14 UM3406KA.
+read -r dmi_product < /sys/class/dmi/id/product_name 2>/dev/null || dmi_product=""
+case $dmi_product in *UM3406KA*) echo "model_ok=1" ;; *) echo "model_ok=0" ;; esac
+
+# hwmon indexes change between boots, so chips are matched by their name file.
+temp="" fan_rpm="" fan_mode="" ppt=""
+for h in /sys/class/hwmon/hwmon*; do
+  [[ -r $h/name ]] || continue
+  read -r n < "$h/name" || continue
+  case $n in
+    k10temp|coretemp|zenpower)
+      [[ -z $temp ]] && read -r temp < "$h/temp1_input" 2>/dev/null ;;
+    asus)
+      read -r fan_rpm < "$h/fan1_input" 2>/dev/null
+      read -r fan_mode < "$h/pwm1_enable" 2>/dev/null ;;
+    amdgpu)
+      # SoC package power (CPU + iGPU) in microwatts.
+      read -r ppt < "$h/power1_average" 2>/dev/null ;;
+  esac
+done
+
+cpu=/sys/devices/system/cpu/cpufreq
+boost="" maxfreq="" cpumax="" cur=0
+read -r boost < "$cpu/boost" 2>/dev/null
+read -r maxfreq < "$cpu/policy0/scaling_max_freq" 2>/dev/null
+read -r cpumax < "$cpu/policy0/amd_pstate_max_freq" 2>/dev/null \
+  || read -r cpumax < "$cpu/policy0/cpuinfo_max_freq" 2>/dev/null
+for p in "$cpu"/policy*; do
+  read -r f < "$p/scaling_cur_freq" 2>/dev/null || continue
+  [[ $f =~ ^[0-9]+$ ]] && (( f > cur )) && cur=$f
+done
+
+echo "temp=$temp"
+echo "fan_rpm=$fan_rpm"
+echo "fan_mode=$fan_mode"
+echo "ppt_uw=$ppt"
+echo "boost=$boost"
+echo "maxfreq=$maxfreq"
+echo "cpumax=$cpumax"
+echo "curfreq=$cur"
+read -r nominal < /sys/devices/system/cpu/cpu0/acpi_cppc/nominal_freq 2>/dev/null && echo "nominal_mhz=$nominal"
+
+[[ $mode == full ]] || exit 0
+
+[[ -x /usr/local/libexec/omarchy-cooldown-helper ]] && echo "helper_file=1" || echo "helper_file=0"
+
+# Power tweaks: what can be read without root. 1 = in the power-saving state.
+# A value that cannot be read is not printed; the panel then asks the helper.
+if [[ -x /usr/bin/iw ]]; then
+  for w in /sys/class/net/*/wireless; do
+    [[ -d $w ]] || continue
+    w=${w%/wireless}; w=${w##*/}
+    [[ $w =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$ ]] || continue
+    case $(/usr/bin/iw dev "$w" get power_save 2>/dev/null) in
+      "Power save: on")  echo "tune_wifi=1" ;;
+      "Power save: off") echo "tune_wifi=0" ;;
+    esac
+    break
+  done
+fi
+if read -r v < /sys/module/pcie_aspm/parameters/policy 2>/dev/null; then
+  case $v in
+    *"[powersave]"*|*"[powersupersave]"*) echo "tune_aspm=1" ;;
+    *"[default]"*|*"[performance]"*)      echo "tune_aspm=0" ;;
+  esac
+fi
+pci=""
+for f in /sys/bus/pci/devices/*/power/control; do
+  read -r v < "$f" 2>/dev/null || continue
+  pci=1
+  [[ $v == on ]] && { pci=0; break; }
+done
+[[ -n $pci ]] && echo "tune_pci=$pci"
+if read -r v < /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null && [[ $v =~ ^[0-9]{1,4}$ ]]; then
+  a=0
+  (( 10#$v > 0 )) && a=1
+  read -r v < /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null && [[ $v == N ]] && a=0
+  echo "tune_audio=$a"
+fi
+if read -r v < /proc/sys/kernel/nmi_watchdog 2>/dev/null; then
+  case $v in 0) echo "tune_nmi=1" ;; 1) echo "tune_nmi=0" ;; esac
+fi
+if read -r v < /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null && [[ $v =~ ^[0-9]{1,6}$ ]]; then
+  (( 10#$v >= 1500 )) && echo "tune_writeback=1" || echo "tune_writeback=0"
+fi
+for f in /sys/bus/pci/drivers/amdgpu/*/power_dpm_force_performance_level; do
+  read -r v < "$f" 2>/dev/null || continue
+  case $v in low) echo "tune_gpu=1" ;; auto|high|manual) echo "tune_gpu=0" ;; esac
+  break
+done
+[[ -x /usr/bin/ryzenadj ]] && echo "ryzenadj_present=1" || echo "ryzenadj_present=0"
+
+# Battery
+b=/sys/class/power_supply/BAT0
+if [[ -d $b ]]; then
+  for k in status capacity power_now energy_now energy_full energy_full_design charge_control_end_threshold; do
+    read -r v < "$b/$k" 2>/dev/null && echo "bat_$k=$v"
+  done
+fi
+for a in /sys/class/power_supply/AC*; do
+  read -r v < "$a/online" 2>/dev/null && { echo "ac_online=$v"; break; }
+done
+
+# Platform profile (quiet / balanced / performance)
+read -r v < /sys/firmware/acpi/platform_profile 2>/dev/null && echo "platform=$v"
+
+# Keyboard backlight and panel brightness
+read -r v < /sys/class/leds/asus::kbd_backlight/brightness 2>/dev/null && echo "kbd=$v"
+read -r v < /sys/class/leds/asus::kbd_backlight/max_brightness 2>/dev/null && echo "kbd_max=$v"
+for d in /sys/class/backlight/*; do
+  read -r v < "$d/brightness" 2>/dev/null && echo "bl=$v"
+  read -r v < "$d/max_brightness" 2>/dev/null && echo "bl_max=$v"
+  break
+done
+
+# Built-in display: name, resolution, current rate and the rates offered at that resolution
+if command -v hyprctl >/dev/null 2>&1; then
+  hyprctl monitors 2>/dev/null | awk '
+    /^Monitor / { if (found) exit; name=$2; take=(name ~ /^eDP/ || first==""); if (first=="") first=name; if (name ~ /^eDP/) found=1; if (!take) next }
+    take && /^[ \t]+[0-9]+x[0-9]+@[0-9.]+ at / { split($1, m, "@"); res=m[1]; hz=m[2]; mon=name }
+    take && /availableModes:/ {
+      n=0
+      for (i=2;i<=NF;i++) { split($i, a, "@"); if (a[1]==res) { sub(/Hz$/, "", a[2]); r=int(a[2]+0.5); rates = rates (rates==""?"":",") r } }
+    }
+    END { if (mon != "") { print "mon_name=" mon; print "mon_res=" res; print "mon_hz=" int(hz+0.5); print "mon_rates=" rates } }'
+fi
+
+# Saved profiles and plugin state: single-line JSON written by the plugin.
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/riebeklis.cooldown/profiles.json"
+st="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/riebeklis.cooldown/state.json"
+[[ -r $cfg ]] && printf 'profiles_json=%s\n' "$(head -c 20000 "$cfg" | tr -d '\n')"
+[[ -r $st ]]  && printf 'state_json=%s\n'    "$(head -c 4000 "$st" | tr -d '\n')"
+read -r v < /proc/sys/kernel/random/boot_id 2>/dev/null && echo "boot_id=$v"

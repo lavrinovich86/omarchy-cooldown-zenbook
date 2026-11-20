@@ -1,0 +1,656 @@
+#!/usr/bin/bash -p
+# Root-side helper for the riebeklis.cooldown plugin.
+#
+# Installed root-owned at /usr/local/libexec/omarchy-cooldown-helper and called
+# by the plugin as `sudo -n <helper> <verb> [args]`. It does only the few things
+# below, validates every argument, and never runs anything it was passed.
+#
+#   version                       print the helper version
+#   check                         print "ok"
+#   fan auto|max                  asus fan mode: auto = 2, max = 0 (full speed)
+#   boost on|off                  CPU turbo boost
+#   maxfreq <kHz>|reset           cap the CPU max frequency on every policy
+#   apply <fan> <boost> <maxfreq> all three in one call; "-" skips a field
+#   tune <knob> on|off            one power knob: on = save power, off = restore
+#                                 knobs: wifi aspm pci audio nmi writeback gpu
+#   tune all on|off               every knob except gpu
+#   tune status                   print tune_<knob>=0|1|na and the tdp lines
+#   tdp set <watts>               CPU power limit, 8..28 W (needs ryzenadj)
+#   tdp reset                     put back the limits saved by the first set
+#   tdp release                   forget the limit this helper set, without touching
+#                                 the chip (the caller hands control back to the firmware,
+#                                 for example by re-applying the platform profile)
+#
+# Every tune knob is a runtime setting: it is gone after a reboot. The values
+# that were there before are kept in STATE_DIR/tune.state so "off" restores
+# exactly what "on" changed.
+set -euo pipefail
+export PATH=/usr/bin:/bin
+IFS=$' \t\n'
+umask 077
+
+readonly VERSION=3
+# Roots. test-helper.sh rewrites every `readonly NAME=/...` line to a fake tree.
+readonly CPUFREQ=/sys/devices/system/cpu/cpufreq
+readonly HWMON=/sys/class/hwmon
+readonly NET=/sys/class/net
+readonly ASPM_POLICY=/sys/module/pcie_aspm/parameters/policy
+readonly PCI_DEVICES=/sys/bus/pci/devices
+readonly HDA_PARAMS=/sys/module/snd_hda_intel/parameters
+readonly NMI_WATCHDOG=/proc/sys/kernel/nmi_watchdog
+readonly DIRTY_WRITEBACK=/proc/sys/vm/dirty_writeback_centisecs
+readonly AMDGPU_DRIVER=/sys/bus/pci/drivers/amdgpu
+readonly STATE_DIR=/run/omarchy-cooldown
+readonly IW=/usr/bin/iw
+readonly RYZENADJ=/usr/bin/ryzenadj
+readonly FLOOR_KHZ=1200000   # refuse caps below 1.2 GHz so a typo cannot cripple the machine
+readonly STATE_FILE=$STATE_DIR/tune.state
+readonly WRITEBACK_SAVE=1500 # centiseconds
+readonly TDP_MIN=8 TDP_MAX=28
+readonly KNOBS="wifi aspm pci audio nmi writeback gpu"
+readonly ALL_KNOBS="wifi aspm pci audio nmi writeback"   # "tune all": gpu is left out on purpose
+readonly RE_PCI='[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]'
+readonly RE_IFACE='[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}'
+
+die() { echo "cooldown-helper: $*" >&2; exit 1; }
+
+asus_hwmon() {
+  local h n
+  for h in "$HWMON"/hwmon*; do
+    [[ -r $h/name ]] || continue
+    read -r n < "$h/name" || continue
+    [[ $n == asus ]] && { echo "$h"; return 0; }
+  done
+  return 1
+}
+
+do_fan() {
+  local val hw
+  case $1 in
+    auto) val=2 ;;
+    max)  val=0 ;;
+    *)    die "fan needs: auto | max" ;;
+  esac
+  hw=$(asus_hwmon) || die "no asus hwmon device"
+  [[ -w $hw/pwm1_enable ]] || die "fan mode is not writable here"
+  echo "$val" > "$hw/pwm1_enable"
+}
+
+do_boost() {
+  local val
+  case $1 in
+    on)  val=1 ;;
+    off) val=0 ;;
+    *)   die "boost needs: on | off" ;;
+  esac
+  [[ -w $CPUFREQ/boost ]] || die "boost is not writable here"
+  echo "$val" > "$CPUFREQ/boost"
+}
+
+do_maxfreq() {
+  local want=0 p lo hi top target
+  if [[ $1 != reset ]]; then
+    [[ $1 =~ ^[1-9][0-9]{6,7}$ ]] || die "maxfreq needs: <kHz> | reset"
+    want=$((10#$1))
+    (( want >= FLOOR_KHZ )) || die "maxfreq below floor ($FLOOR_KHZ kHz)"
+  fi
+  for p in "$CPUFREQ"/policy*; do
+    [[ -w $p/scaling_max_freq ]] || continue
+    read -r lo < "$p/cpuinfo_min_freq"
+    read -r hi < "$p/cpuinfo_max_freq"
+    if [[ $1 == reset ]]; then
+      # With boost off cpuinfo_max_freq is the lower, non-boost ceiling.
+      # Writing the boost ceiling keeps "no cap" true after boost comes back.
+      top=$hi
+      if [[ -r $p/amd_pstate_max_freq ]]; then read -r top < "$p/amd_pstate_max_freq"; fi
+      target=$top
+    else
+      target=$want
+      (( target > hi )) && target=$hi
+      (( target < lo )) && target=$lo
+    fi
+    echo "$target" > "$p/scaling_max_freq"
+  done
+}
+
+# ---- Small file helpers ---------------------------------------------------
+# rd FILE: first line of FILE into REPLY ("" when it cannot be read).
+rd() {
+  REPLY=""
+  [[ -r $1 ]] || return 0
+  { IFS= read -r REPLY < "$1"; } 2>/dev/null || true
+}
+
+# wr FILE VALUE: write VALUE, return 1 (quietly) when the kernel refuses.
+wr() {
+  [[ -w $1 ]] || return 1
+  { printf '%s\n' "$2" > "$1"; } 2>/dev/null || return 1
+}
+
+# ---- Saved originals --------------------------------------------------------
+# tune.state holds key=value lines. It is never sourced: every line is matched
+# against a fixed list of keys, each with its own value pattern, and anything
+# else is dropped.
+declare -A ST=()
+
+st_valid() {
+  local re
+  case $1 in
+    wifi)       re="^${RE_IFACE}(,${RE_IFACE}){0,7}$" ;;
+    aspm)       re='^(default|performance)$' ;;
+    pci)        re="^${RE_PCI}(,${RE_PCI}){0,255}$" ;;
+    audio_ps)   re='^[0-9]{1,4}$' ;;
+    audio_ctl)  re='^[YN]$' ;;
+    nmi)        re='^[01]$' ;;
+    writeback)  re='^[0-9]{1,6}$' ;;
+    gpu)        re='^(auto|high|manual)$' ;;
+    tdp_stapm|tdp_fast|tdp_slow) re='^[1-9][0-9]{3,5}$' ;;
+    tdp_unknown) re='^1$' ;;
+    tdp_set)    re='^[0-9]{1,2}$' ;;
+    *) return 1 ;;
+  esac
+  [[ $2 =~ $re ]]
+}
+
+st_load() {
+  local line k v n=0
+  ST=()
+  # A regular file we own, nothing else.
+  [[ -f $STATE_FILE && ! -L $STATE_FILE && -O $STATE_FILE && -r $STATE_FILE ]] || return 0
+  while IFS= read -r line && (( n++ < 64 )); do
+    (( ${#line} <= 4096 )) || continue
+    [[ $line =~ ^([a-z_]{1,16})=(.*)$ ]] || continue
+    k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}   # st_valid runs its own match
+    st_valid "$k" "$v" || continue
+    ST[$k]=$v
+  done < "$STATE_FILE"
+}
+
+st_dir() {
+  if [[ ! -e $STATE_DIR && ! -L $STATE_DIR ]]; then
+    mkdir -m 0700 -- "$STATE_DIR" || die "cannot create $STATE_DIR"
+  fi
+  [[ -d $STATE_DIR && ! -L $STATE_DIR && -O $STATE_DIR ]] || die "$STATE_DIR is not a directory owned by this user"
+  chmod 0700 -- "$STATE_DIR"
+}
+
+# Written to a temp file in the same directory, then renamed over the old one.
+st_save() {
+  local k tmp=$STATE_FILE.tmp.$$
+  st_dir
+  rm -f -- "$tmp"
+  (
+    set -o noclobber
+    for k in wifi aspm pci audio_ps audio_ctl nmi writeback gpu tdp_stapm tdp_fast tdp_slow tdp_unknown tdp_set; do
+      [[ -n ${ST[$k]:-} ]] || continue
+      st_valid "$k" "${ST[$k]}" || continue
+      printf '%s=%s\n' "$k" "${ST[$k]}"
+    done > "$tmp"
+  ) || die "cannot write the state file"
+  chmod 0600 -- "$tmp"
+  mv -f -- "$tmp" "$STATE_FILE" || die "cannot write the state file"
+}
+
+# One writer at a time.
+st_lock() {
+  st_dir
+  exec 9> "$STATE_DIR/lock" || die "cannot lock the state"
+  flock -w 10 9 || die "another change is still running"
+  st_load
+}
+
+# ---- Knob: wifi -------------------------------------------------------------
+# Interface names come from sysfs only, never from an argument.
+wifi_ifaces() {
+  local d n
+  WIFI_IFACES=()
+  for d in "$NET"/*/wireless; do
+    [[ -d $d ]] || continue
+    n=${d%/wireless}; n=${n##*/}
+    [[ $n =~ ^${RE_IFACE}$ ]] || continue
+    WIFI_IFACES+=("$n")
+    (( ${#WIFI_IFACES[@]} < 8 )) || break
+  done
+}
+
+# wifi_get IFACE: prints on | off, or fails.
+wifi_get() {
+  local out
+  out=$(timeout 5 "$IW" dev "$1" get power_save 2>/dev/null) || return 1
+  case $out in
+    "Power save: on")  echo on ;;
+    "Power save: off") echo off ;;
+    *) return 1 ;;
+  esac
+}
+
+wifi_supported() { [[ -x $IW ]] || return 1; wifi_ifaces; (( ${#WIFI_IFACES[@]} > 0 )); }
+
+wifi_state() {
+  local i s
+  wifi_supported || { echo na; return; }
+  for i in "${WIFI_IFACES[@]}"; do
+    s=$(wifi_get "$i") || { echo na; return; }
+    [[ $s == on ]] || { echo 0; return; }
+  done
+  echo 1
+}
+
+wifi_on() {
+  local i s saved=${ST[wifi]:-} changed=0
+  wifi_supported || die "wifi: no Wi-Fi interface or no iw"
+  for i in "${WIFI_IFACES[@]}"; do
+    s=$(wifi_get "$i") || die "wifi: cannot read power save on $i"
+    [[ $s == off ]] || continue
+    timeout 5 "$IW" dev "$i" set power_save on >/dev/null 2>&1 || die "wifi: cannot set power save on $i"
+    [[ ,$saved, == *,$i,* ]] || { saved=${saved:+$saved,}$i; changed=1; }
+  done
+  if (( changed )); then ST[wifi]=$saved; st_save; fi
+}
+
+wifi_off() {
+  local i saved=${ST[wifi]:-} list
+  [[ -n $saved ]] || { echo "wifi: nothing to restore"; return 0; }
+  wifi_supported || die "wifi: no Wi-Fi interface or no iw"
+  IFS=, read -r -a list <<< "$saved"
+  for i in "${list[@]}"; do
+    # Only an interface that is still there, as sysfs names it now.
+    [[ " ${WIFI_IFACES[*]} " == *" $i "* ]] || continue
+    timeout 5 "$IW" dev "$i" set power_save off >/dev/null 2>&1 || die "wifi: cannot restore power save on $i"
+  done
+  unset 'ST[wifi]'; st_save
+}
+
+# ---- Knob: aspm -------------------------------------------------------------
+# The policy file reads like "[default] performance powersave powersupersave".
+aspm_cur() {
+  rd "$ASPM_POLICY"
+  if [[ $REPLY =~ \[([a-z]+)\] ]]; then REPLY=${BASH_REMATCH[1]}
+  elif [[ ! $REPLY =~ ^[a-z]+$ ]]; then REPLY=""
+  fi
+}
+
+aspm_state() {
+  [[ -r $ASPM_POLICY ]] || { echo na; return; }
+  aspm_cur
+  case $REPLY in
+    powersave|powersupersave) echo 1 ;;
+    default|performance)      echo 0 ;;
+    *)                        echo na ;;
+  esac
+}
+
+aspm_on() {
+  [[ -w $ASPM_POLICY ]] || die "aspm: the policy is not writable here"
+  aspm_cur
+  case $REPLY in
+    powersave|powersupersave) return 0 ;;   # already saving; leave it and save nothing
+    default|performance) ;;
+    *) die "aspm: unexpected policy" ;;
+  esac
+  local orig=$REPLY
+  wr "$ASPM_POLICY" powersave || die "aspm: the firmware does not allow a policy change"
+  if [[ -z ${ST[aspm]:-} ]]; then ST[aspm]=$orig; st_save; fi
+}
+
+aspm_off() {
+  [[ -n ${ST[aspm]:-} ]] || { echo "aspm: nothing to restore"; return 0; }
+  wr "$ASPM_POLICY" "${ST[aspm]}" || die "aspm: cannot restore the policy"
+  unset 'ST[aspm]'; st_save
+}
+
+# ---- Knob: pci --------------------------------------------------------------
+pci_state() {
+  local f a seen=0
+  for f in "$PCI_DEVICES"/*/power/control; do
+    [[ -r $f ]] || continue
+    a=${f%/power/control}; a=${a##*/}
+    [[ $a =~ ^${RE_PCI}$ ]] || continue
+    seen=1
+    rd "$f"
+    [[ $REPLY == on ]] && { echo 0; return; }
+  done
+  (( seen )) && echo 1 || echo na
+}
+
+pci_on() {
+  local f a saved=${ST[pci]:-} seen=0 changed=0
+  for f in "$PCI_DEVICES"/*/power/control; do
+    [[ -w $f ]] || continue
+    a=${f%/power/control}; a=${a##*/}
+    [[ $a =~ ^${RE_PCI}$ ]] || continue
+    seen=1
+    rd "$f"
+    [[ $REPLY == on ]] || continue
+    wr "$f" auto || continue
+    [[ ,$saved, == *,$a,* ]] || { saved=${saved:+$saved,}$a; changed=1; }
+  done
+  (( seen )) || die "pci: no PCI power controls here"
+  # Saved after the loop: a device set to auto but not recorded could not be restored.
+  if (( changed )); then
+    st_valid pci "$saved" || die "pci: too many devices to remember"
+    ST[pci]=$saved; st_save
+  fi
+}
+
+pci_off() {
+  local a saved=${ST[pci]:-} list
+  [[ -n $saved ]] || { echo "pci: nothing to restore"; return 0; }
+  IFS=, read -r -a list <<< "$saved"
+  for a in "${list[@]}"; do
+    [[ $a =~ ^${RE_PCI}$ ]] || continue
+    wr "$PCI_DEVICES/$a/power/control" on || true   # the device may be gone
+  done
+  unset 'ST[pci]'; st_save
+}
+
+# ---- Knob: audio ------------------------------------------------------------
+audio_state() {
+  local ps
+  [[ -r $HDA_PARAMS/power_save ]] || { echo na; return; }
+  rd "$HDA_PARAMS/power_save"; ps=$REPLY
+  [[ $ps =~ ^[0-9]{1,4}$ ]] || { echo na; return; }
+  (( 10#$ps > 0 )) || { echo 0; return; }
+  if [[ -r $HDA_PARAMS/power_save_controller ]]; then
+    rd "$HDA_PARAMS/power_save_controller"
+    [[ $REPLY == N ]] && { echo 0; return; }
+  fi
+  echo 1
+}
+
+audio_on() {
+  local ps=$HDA_PARAMS/power_save ctl=$HDA_PARAMS/power_save_controller changed=0
+  [[ -w $ps ]] || die "audio: no writable snd_hda_intel power_save here"
+  rd "$ps"
+  [[ $REPLY =~ ^[0-9]{1,4}$ ]] || die "audio: unexpected power_save value"
+  if (( 10#$REPLY == 0 )); then
+    wr "$ps" 1 || die "audio: cannot set power_save"
+    if [[ -z ${ST[audio_ps]:-} ]]; then ST[audio_ps]=0; changed=1; fi
+  fi
+  if [[ -w $ctl ]]; then
+    rd "$ctl"
+    if [[ $REPLY == N ]] && wr "$ctl" Y; then
+      if [[ -z ${ST[audio_ctl]:-} ]]; then ST[audio_ctl]=N; changed=1; fi
+    fi
+  fi
+  if (( changed )); then st_save; fi
+}
+
+audio_off() {
+  [[ -n ${ST[audio_ps]:-}${ST[audio_ctl]:-} ]] || { echo "audio: nothing to restore"; return 0; }
+  if [[ -n ${ST[audio_ps]:-} ]]; then
+    wr "$HDA_PARAMS/power_save" "${ST[audio_ps]}" || die "audio: cannot restore power_save"
+  fi
+  if [[ -n ${ST[audio_ctl]:-} ]]; then
+    wr "$HDA_PARAMS/power_save_controller" "${ST[audio_ctl]}" || die "audio: cannot restore power_save_controller"
+  fi
+  unset 'ST[audio_ps]' 'ST[audio_ctl]'; st_save
+}
+
+# ---- Knob: nmi --------------------------------------------------------------
+nmi_state() {
+  [[ -r $NMI_WATCHDOG ]] || { echo na; return; }
+  rd "$NMI_WATCHDOG"
+  case $REPLY in 0) echo 1 ;; 1) echo 0 ;; *) echo na ;; esac
+}
+
+nmi_on() {
+  [[ -w $NMI_WATCHDOG ]] || die "nmi: the watchdog setting is not writable here"
+  rd "$NMI_WATCHDOG"
+  case $REPLY in
+    0) return 0 ;;
+    1) ;;
+    *) die "nmi: unexpected value" ;;
+  esac
+  wr "$NMI_WATCHDOG" 0 || die "nmi: cannot turn the watchdog off"
+  if [[ -z ${ST[nmi]:-} ]]; then ST[nmi]=1; st_save; fi
+}
+
+nmi_off() {
+  [[ -n ${ST[nmi]:-} ]] || { echo "nmi: nothing to restore"; return 0; }
+  wr "$NMI_WATCHDOG" "${ST[nmi]}" || die "nmi: cannot restore the watchdog"
+  unset 'ST[nmi]'; st_save
+}
+
+# ---- Knob: writeback --------------------------------------------------------
+writeback_state() {
+  [[ -r $DIRTY_WRITEBACK ]] || { echo na; return; }
+  rd "$DIRTY_WRITEBACK"
+  [[ $REPLY =~ ^[0-9]{1,6}$ ]] || { echo na; return; }
+  (( 10#$REPLY >= WRITEBACK_SAVE )) && echo 1 || echo 0
+}
+
+writeback_on() {
+  local orig
+  [[ -w $DIRTY_WRITEBACK ]] || die "writeback: the setting is not writable here"
+  rd "$DIRTY_WRITEBACK"
+  [[ $REPLY =~ ^[0-9]{1,6}$ ]] || die "writeback: unexpected value"
+  orig=$((10#$REPLY))
+  (( orig >= WRITEBACK_SAVE )) && return 0
+  wr "$DIRTY_WRITEBACK" "$WRITEBACK_SAVE" || die "writeback: cannot set the interval"
+  if [[ -z ${ST[writeback]:-} ]]; then ST[writeback]=$orig; st_save; fi
+}
+
+writeback_off() {
+  [[ -n ${ST[writeback]:-} ]] || { echo "writeback: nothing to restore"; return 0; }
+  wr "$DIRTY_WRITEBACK" "${ST[writeback]}" || die "writeback: cannot restore the interval"
+  unset 'ST[writeback]'; st_save
+}
+
+# ---- Knob: gpu --------------------------------------------------------------
+# The device is whatever the amdgpu driver is bound to, not a fixed card number.
+gpu_file() {
+  local d a
+  GPU_FILE=""
+  for d in "$AMDGPU_DRIVER"/*; do
+    a=${d##*/}
+    [[ $a =~ ^${RE_PCI}$ ]] || continue
+    [[ -e $d/power_dpm_force_performance_level ]] || continue
+    GPU_FILE=$d/power_dpm_force_performance_level
+    return 0
+  done
+  return 1
+}
+
+gpu_state() {
+  gpu_file && [[ -r $GPU_FILE ]] || { echo na; return; }
+  rd "$GPU_FILE"
+  case $REPLY in
+    low) echo 1 ;;
+    auto|high|manual) echo 0 ;;
+    *) echo na ;;
+  esac
+}
+
+gpu_on() {
+  local orig
+  gpu_file && [[ -w $GPU_FILE ]] || die "gpu: no amdgpu performance level here"
+  rd "$GPU_FILE"; orig=$REPLY
+  case $orig in
+    low) return 0 ;;
+    auto|high|manual) ;;
+    *) die "gpu: unexpected performance level" ;;
+  esac
+  wr "$GPU_FILE" low || die "gpu: cannot set the performance level"
+  if [[ -z ${ST[gpu]:-} ]]; then ST[gpu]=$orig; st_save; fi
+}
+
+gpu_off() {
+  [[ -n ${ST[gpu]:-} ]] || { echo "gpu: nothing to restore"; return 0; }
+  gpu_file && [[ -w $GPU_FILE ]] || die "gpu: no amdgpu performance level here"
+  wr "$GPU_FILE" "${ST[gpu]}" || die "gpu: cannot restore the performance level"
+  unset 'ST[gpu]'; st_save
+}
+
+# ---- tune -------------------------------------------------------------------
+# Both arguments are checked against fixed lists before this is called, so the
+# function name below is built from known words only.
+tune_one() { "${1}_${2}"; }
+
+knob_owned() {
+  case $1 in
+    audio) [[ -n ${ST[audio_ps]:-}${ST[audio_ctl]:-} ]] ;;
+    *)     [[ -n ${ST[$1]:-} ]] ;;
+  esac
+}
+
+do_tune() {
+  local knob=$1 sw=$2 k rc ok=0
+  case $sw in on|off) ;; *) die "tune needs: <knob> on | off" ;; esac
+  case $knob in
+    wifi|aspm|pci|audio|nmi|writeback|gpu)
+      st_lock
+      tune_one "$knob" "$sw"
+      ;;
+    all)
+      st_lock
+      for k in $ALL_KNOBS; do
+        # A subshell per knob: one unsupported knob must not stop the rest.
+        # Each knob saves its own state, so the next one reloads it.
+        set +e
+        ( set -e; st_load; tune_one "$k" "$sw" )
+        rc=$?
+        set -e
+        (( rc == 0 )) && ok=1
+      done
+      (( ok )) || die "tune all: no knob could be changed"
+      ;;
+    *) die "tune needs a knob: $KNOBS | all | status" ;;
+  esac
+}
+
+# ---- tdp --------------------------------------------------------------------
+tdp_available() { [[ -f $RYZENADJ && -x $RYZENADJ ]]; }
+
+# Reads the three limits from `ryzenadj -i` into TDP_NOW[stapm|fast|slow] (mW).
+# Fails unless all three are there and look sane.
+declare -A TDP_NOW=()
+tdp_read() {
+  local out line mw
+  TDP_NOW=()
+  out=$(timeout 10 "$RYZENADJ" -i 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    [[ $line =~ ^\|[^|]*\|[[:space:]]*([0-9]{1,3})\.([0-9]{3})[0-9]*[[:space:]]*\|[[:space:]]*(stapm|fast|slow)-limit[[:space:]]*\|[[:space:]]*$ ]] || continue
+    mw=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} ))
+    (( mw >= 1000 && mw <= 200000 )) || continue
+    TDP_NOW[${BASH_REMATCH[3]}]=$mw
+  done <<< "$out"
+  [[ -n ${TDP_NOW[stapm]:-} && -n ${TDP_NOW[fast]:-} && -n ${TDP_NOW[slow]:-} ]]
+}
+
+tdp_apply() {
+  timeout 10 "$RYZENADJ" "--stapm-limit=$1" "--fast-limit=$2" "--slow-limit=$3" >/dev/null 2>&1
+}
+
+do_tdp_set() {
+  local w mw
+  [[ $1 =~ ^[0-9]{1,2}$ ]] || die "tdp set needs whole watts, $TDP_MIN to $TDP_MAX"
+  w=$((10#$1))
+  (( w >= TDP_MIN && w <= TDP_MAX )) || die "tdp set needs whole watts, $TDP_MIN to $TDP_MAX"
+  tdp_available || die "tdp: ryzenadj is not installed ($RYZENADJ)"
+  st_lock
+  # First set only: remember what the firmware had, or that it could not be read.
+  if [[ -z ${ST[tdp_stapm]:-} && -z ${ST[tdp_unknown]:-} ]]; then
+    if tdp_read; then
+      ST[tdp_stapm]=${TDP_NOW[stapm]}; ST[tdp_fast]=${TDP_NOW[fast]}; ST[tdp_slow]=${TDP_NOW[slow]}
+    else
+      ST[tdp_unknown]=1
+    fi
+    st_save
+  fi
+  mw=$(( w * 1000 ))
+  tdp_apply "$mw" "$mw" "$mw" || die "tdp: ryzenadj could not set the limit (chip not supported?)"
+  ST[tdp_set]=$w; st_save
+}
+
+do_tdp_reset() {
+  tdp_available || die "tdp: ryzenadj is not installed ($RYZENADJ)"
+  st_lock
+  if [[ -n ${ST[tdp_stapm]:-} && -n ${ST[tdp_fast]:-} && -n ${ST[tdp_slow]:-} ]]; then
+    tdp_apply "${ST[tdp_stapm]}" "${ST[tdp_fast]}" "${ST[tdp_slow]}" || die "tdp: ryzenadj could not restore the limits"
+    unset 'ST[tdp_stapm]' 'ST[tdp_fast]' 'ST[tdp_slow]' 'ST[tdp_set]'; st_save
+  elif [[ -n ${ST[tdp_unknown]:-} ]]; then
+    die "tdp: the original limits could not be read, so they cannot be restored until reboot"
+  else
+    echo "tdp: nothing to restore"
+  fi
+}
+
+# Forget what this helper set. It does not call ryzenadj: it is for the case where
+# the original limits cannot be read back, and something else (the platform
+# profile) has put the firmware limits back.
+do_tdp_release() {
+  st_lock
+  unset 'ST[tdp_stapm]' 'ST[tdp_fast]' 'ST[tdp_slow]' 'ST[tdp_set]' 'ST[tdp_unknown]'
+  st_save
+}
+
+# ---- status -----------------------------------------------------------------
+# Reads only. own_<knob>=1 means this helper changed the knob and can restore it.
+do_status() {
+  local k cur=-
+  st_load
+  for k in $KNOBS; do
+    echo "tune_$k=$("${k}_state")"
+    if knob_owned "$k"; then echo "own_$k=1"; else echo "own_$k=0"; fi
+  done
+  if tdp_available; then
+    echo "tdp_available=1"
+    if tdp_read; then cur=$(( (TDP_NOW[stapm] + 500) / 1000 )); fi
+  else
+    echo "tdp_available=0"
+  fi
+  echo "tdp_current=$cur"
+  echo "tdp_set=${ST[tdp_set]:--}"
+  if [[ -n ${ST[tdp_stapm]:-} ]]; then echo "tdp_restore=1"
+  elif [[ -n ${ST[tdp_unknown]:-} ]]; then echo "tdp_restore=0"
+  else echo "tdp_restore=-"
+  fi
+}
+
+verb=${1:-}
+# Built for one laptop: ASUS Zenbook 14 UM3406KA. Refuse everything else except
+# the version query, so a copy on another machine cannot write to its hardware.
+if [[ $verb != version ]]; then
+  read -r DMI_PRODUCT < /sys/class/dmi/id/product_name 2>/dev/null || DMI_PRODUCT=""
+  [[ $DMI_PRODUCT == *UM3406KA* ]] || die "this helper only works on the ASUS Zenbook 14 UM3406KA"
+fi
+case $verb in
+  version) echo "$VERSION" ;;
+  check)   echo ok ;;
+  fan)     [[ $# -eq 2 ]] || die "fan needs one argument";     do_fan "$2" ;;
+  boost)   [[ $# -eq 2 ]] || die "boost needs one argument";   do_boost "$2" ;;
+  maxfreq) [[ $# -eq 2 ]] || die "maxfreq needs one argument"; do_maxfreq "$2" ;;
+  apply)
+    [[ $# -eq 4 ]] || die "apply needs: <fan> <boost> <maxfreq>"
+    # Validate every field before changing anything, so a bad value cannot
+    # leave the machine half-applied.
+    case $2 in -|auto|max) ;; *) die "fan needs: auto | max | -" ;; esac
+    case $3 in -|on|off) ;; *) die "boost needs: on | off | -" ;; esac
+    if [[ $4 != - && $4 != reset ]]; then
+      [[ $4 =~ ^[1-9][0-9]{6,7}$ ]] || die "maxfreq needs: <kHz> | reset | -"
+      (( 10#$4 >= FLOOR_KHZ )) || die "maxfreq below floor ($FLOOR_KHZ kHz)"
+    fi
+    # Order matters: boost first, so a cap is clamped against the right ceiling.
+    [[ $3 == - ]] || do_boost "$3"
+    [[ $4 == - ]] || do_maxfreq "$4"
+    [[ $2 == - ]] || do_fan "$2"
+    ;;
+  tune)
+    if [[ $# -eq 2 && $2 == status ]]; then
+      do_status
+    else
+      [[ $# -eq 3 ]] || die "tune needs: <knob> on | off, or: status"
+      do_tune "$2" "$3"
+    fi
+    ;;
+  tdp)
+    case ${2:-} in
+      set)   [[ $# -eq 3 ]] || die "tdp set needs one argument: <watts>"; do_tdp_set "$3" ;;
+      reset) [[ $# -eq 2 ]] || die "tdp reset takes no argument"; do_tdp_reset ;;
+      release) [[ $# -eq 2 ]] || die "tdp release takes no argument"; do_tdp_release ;;
+      *)     die "tdp needs: set <watts> | reset | release" ;;
+    esac
+    ;;
+  *) die "usage: version | check | fan | boost | maxfreq | apply | tune | tdp" ;;
+esac

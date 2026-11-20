@@ -1,0 +1,55 @@
+#!/bin/bash
+# Read-only. Lists installed Omarchy themes with their background color.
+#   @current<TAB>Current Theme Name
+#   Theme Name<TAB>#rrggbb<TAB>sys|user   (empty color when the theme has none;
+#                                           sys = shipped with Omarchy, user = in ~/.config/omarchy/themes only)
+# Names are the display names that omarchy-theme-list prints and
+# omarchy-theme-set accepts. The color is found the way omarchy-theme-set
+# stages a theme: the user's folder is laid over the system one, colors.toml
+# wins, and alacritty.toml ([colors.primary] background) is the fallback.
+
+root=${OMARCHY_PATH:-/usr/share/omarchy}
+sys=$root/themes
+usr=$HOME/.config/omarchy/themes
+
+printf '@current\t%s\n' "$(timeout 3 omarchy-theme-current 2>/dev/null | head -n 1)"
+
+# The value of `background = "..."` in a line: the quoted text, else the bare word.
+AWK_VALUE='function val(line,   v) {
+  sub(/^[^=]*=/, "", line)
+  if (match(line, /["\047][^"\047]*["\047]/)) return substr(line, RSTART + 1, RLENGTH - 2)
+  v = line; sub(/[ \t]*#.*/, "", v); gsub(/[ \t\r]/, "", v); return v
+}
+function ok(v) { return v ~ /^(#|0x)[0-9a-fA-F]{6}$/ }'
+
+# First top-level background in a colors.toml (not dark_background and friends)
+from_colors() {
+  awk "$AWK_VALUE"'
+    /^[ \t]*background[ \t]*=/ { v = val($0); if (ok(v)) { print v; exit } }' "$1" 2>/dev/null
+}
+# background under [colors.primary] in an alacritty.toml
+from_alacritty() {
+  awk "$AWK_VALUE"'
+    /^[ \t]*\[/ { s = $0; gsub(/[ \t]/, "", s); insec = (s ~ /^\[colors\.primary\]/); next }
+    insec && /^[ \t]*background[ \t]*=/ { v = val($0); if (ok(v)) { print v; exit } }' "$1" 2>/dev/null
+}
+
+timeout 5 omarchy-theme-list 2>/dev/null | while IFS= read -r name; do
+  [[ -n $name ]] || continue
+  folder=$name
+  if [[ ! -d $sys/$name && ! -d $usr/$name ]]; then
+    folder=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')
+  fi
+  color=""
+  for f in "$usr/$folder/colors.toml" "$sys/$folder/colors.toml"; do
+    [[ -f $f ]] && { color=$(from_colors "$f"); break; }
+  done
+  if [[ -z $color ]]; then
+    for f in "$usr/$folder/alacritty.toml" "$sys/$folder/alacritty.toml"; do
+      [[ -f $f ]] && { color=$(from_alacritty "$f"); [[ -n $color ]] && break; }
+    done
+  fi
+  src=user; [[ -d $sys/$folder ]] && src=sys
+  printf '%s\t%s\t%s\n' "$name" "$color" "$src"
+done
+exit 0

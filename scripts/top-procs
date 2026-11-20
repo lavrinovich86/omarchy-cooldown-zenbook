@@ -1,0 +1,148 @@
+#!/usr/bin/python3 -I
+"""Lists the heaviest process groups by live CPU use, as one line of JSON.
+
+CPU use is measured between two runs: each run stores the CPU time of every
+process in a small snapshot file and the next run takes the difference. The
+first run therefore has no figures yet and reports "warm": false.
+
+Processes are grouped by program name, so one browser with forty helper
+processes shows up as one row. A group is only "killable" when every process in
+it belongs to the current user and none is a protected system or desktop
+process. Only killable groups list their pids.
+
+Usage: top-procs [max_rows]
+"""
+import json
+import os
+import sys
+import time
+
+CLK = os.sysconf("SC_CLK_TCK")
+PAGE = os.sysconf("SC_PAGE_SIZE")
+ME = os.getuid()
+SELF = os.getpid()
+SNAP = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "riebeklis-cooldown-procs.json")
+
+# Never offered for quitting. The desktop, audio, login session and the plugin's own tools.
+PROTECTED = {
+    "Hyprland", "hyprland", "quickshell", "systemd", "(sd-pam)", "dbus-daemon", "dbus-broker",
+    "dbus-broker-lau", "pipewire", "pipewire-pulse", "wireplumber", "uwsm", "Xwayland",
+    "hypridle", "hyprlock", "hyprsunset", "polkit-gnome-au", "xdg-desktop-por", "gnome-keyring-d",
+    "sudo", "login", "agetty", "sshd", "kill", "ps", "python3",
+}
+INTERPRETERS = {"node", "python", "python3", "java", "bash", "sh", "zsh", "electron", "ruby", "perl"}
+
+
+def group_name(comm, pid):
+    """Interpreters are named after the script they run, so 'node' is not one big row."""
+    if comm not in INTERPRETERS:
+        return comm
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            args = f.read().split(b"\0")
+    except OSError:
+        return comm
+    for a in args[1:6]:
+        s = a.decode("utf-8", "replace")
+        if s and not s.startswith("-"):
+            return (comm + " " + os.path.basename(s))[:28]
+    return comm
+
+
+def read_procs():
+    procs = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == SELF:
+            continue
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                raw = f.read().decode("utf-8", "replace")
+            uid = os.stat("/proc/%d" % pid).st_uid
+        except OSError:
+            continue
+        lp, rp = raw.find("("), raw.rfind(")")
+        if lp < 0 or rp < 0:
+            continue
+        comm = raw[lp + 1:rp]
+        rest = raw[rp + 2:].split()
+        try:
+            ticks = int(rest[11]) + int(rest[12])      # utime + stime
+            rss = int(rest[21]) * PAGE
+            ppid = int(rest[1])
+        except (IndexError, ValueError):
+            continue
+        if ppid == 2 or pid == 2:                      # kernel threads
+            continue
+        procs[pid] = {"comm": comm, "ticks": ticks, "rss": rss, "uid": uid}
+    return procs
+
+
+def load_snapshot():
+    try:
+        with open(SNAP) as f:
+            d = json.load(f)
+        return float(d["t"]), {int(k): int(v) for k, v in d["p"].items()}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+
+
+def save_snapshot(now, procs):
+    tmp = SNAP + ".%d" % SELF
+    try:
+        with open(tmp, "w") as f:
+            json.dump({"t": now, "p": {str(p): v["ticks"] for p, v in procs.items()}}, f)
+        os.replace(tmp, SNAP)
+    except OSError:
+        pass
+
+
+def main():
+    max_rows = 8
+    if len(sys.argv) > 1 and sys.argv[1].isdigit():
+        max_rows = max(1, min(20, int(sys.argv[1])))
+
+    now = time.time()
+    procs = read_procs()
+    then, before = load_snapshot()
+    warm = then is not None and 0.3 <= now - then <= 120
+
+    groups = {}
+    total_busy = 0.0
+    for pid, p in procs.items():
+        cpu = 0.0
+        if warm and pid in before and p["ticks"] >= before[pid]:
+            cpu = (p["ticks"] - before[pid]) / CLK / (now - then) * 100.0
+        total_busy += cpu
+        name = group_name(p["comm"], pid)
+        g = groups.setdefault(name, {"name": name, "cpu": 0.0, "rss": 0, "count": 0,
+                                     "pids": [], "killable": True})
+        g["cpu"] += cpu
+        g["rss"] += p["rss"]
+        g["count"] += 1
+        if p["uid"] != ME or p["comm"] in PROTECTED or name in PROTECTED:
+            g["killable"] = False
+        elif len(g["pids"]) < 200:
+            g["pids"].append(pid)
+
+    save_snapshot(now, procs)
+
+    rows = sorted(groups.values(), key=lambda g: g["cpu"], reverse=True)[:max_rows]
+    out = []
+    for g in rows:
+        out.append({
+            "name": g["name"][:28],
+            "cpu": round(g["cpu"], 1),
+            "share": round(g["cpu"] / total_busy, 4) if total_busy > 0 else 0,
+            "rssMb": int(g["rss"] / 1048576),
+            "count": g["count"],
+            "killable": g["killable"],
+            "pids": g["pids"] if g["killable"] else [],
+        })
+    print(json.dumps({"warm": warm, "totalCpu": round(total_busy, 1), "rows": out}, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

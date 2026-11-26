@@ -5,8 +5,10 @@ const ctx = {}; vm.createContext(ctx); vm.runInContext(src, ctx)
 const P = ctx
 
 // sanitize: bad input falls back to neutral values and is clamped
-let s = P.sanitize({ fan: "turbo", boost: "x", cap: 5, refresh: 9999, platform: "x", kbd: "neon", brightness: 2 })
-assert.deepStrictEqual(JSON.parse(JSON.stringify(s)), { fan: "auto", boost: true, cap: 1200000, platform: "Balanced", refresh: 360, kbd: "", brightness: 5, squeeze: false, tdp: 0, theme: false, sleep: "" })
+let s = P.sanitize({ fan: "turbo", boost: "x", cap: 5, refresh: 9999, platform: "x", kbd: "neon", brightness: 2, epp: "turbo", noAnimations: "yes" })
+assert.deepStrictEqual(JSON.parse(JSON.stringify(s)), { fan: "auto", boost: true, cap: 1200000, platform: "Balanced", refresh: 360, kbd: "", brightness: 5, squeeze: false, tdp: 0, theme: false, sleep: "", epp: "", noAnimations: false })
+assert.strictEqual(P.sanitize({ epp: "power" }).epp, "power"); assert.strictEqual(P.sanitize({ noAnimations: true }).noAnimations, true)
+assert.strictEqual(P.builtin("extreme").noAnimations, true); assert.strictEqual(P.builtin("extreme").epp, "power")
 assert.strictEqual(P.sanitize({ tdp: 3 }).tdp, 8); assert.strictEqual(P.sanitize({ tdp: 99 }).tdp, 28); assert.strictEqual(P.sanitize({ tdp: "x" }).tdp, 0)
 assert.strictEqual(P.sanitize({ sleep: "weird" }).sleep, ""); assert.strictEqual(P.sanitize({ sleep: "battery" }).sleep, "battery")
 assert.strictEqual(P.sanitize({ squeeze: "yes" }).squeeze, false); assert.strictEqual(P.builtin("extreme").tdp, 10); assert.strictEqual(P.builtin("extreme").squeeze, true)
@@ -18,6 +20,7 @@ assert.strictEqual(P.cleanName("  a\u0000b\n c  "), "a b c")
 assert.strictEqual(P.cleanName("x".repeat(40)).length, 24)
 assert.strictEqual(P.cleanName(null), "")
 assert.strictEqual(P.cleanName("<b>&\"x\""), "b x")
+assert.strictEqual(P.cleanName("100%1 Work"), "100 1 Work")
 
 // parse / serialize round trip, duplicate and bad names dropped
 let list = P.parseCustom(JSON.stringify({ profiles: [{ name: "Work", fan: "max" }, { name: "Work" }, { name: "  " }, { name: "<img src=x>", boost: false }] }))
@@ -56,10 +59,21 @@ assert.strictEqual(P.differs(perf, Object.assign({}, live, { refresh: 60 })), tr
 assert.strictEqual(P.differs(perf, Object.assign({}, live, { fan: "max" })), true)
 assert.strictEqual(P.differs(P.builtin("saver"), Object.assign({}, live, { platform: "quiet", boost: false, refresh: 60, kbd: "off", brightness: 41 })), false)
 assert.strictEqual(P.differs(P.builtin("saver"), Object.assign({}, live, { platform: "quiet", boost: false, refresh: 60, kbd: "off", brightness: 80 })), true)
+// Performance on battery steps down to Balanced and should not show as modified
+assert.strictEqual(P.differs(perf, Object.assign({}, live, { platform: "balanced", onBattery: true })), false)
+assert.strictEqual(P.differs(perf, Object.assign({}, live, { platform: "balanced", onBattery: false })), true)
+// Changing between two different non-zero CPU caps must count as modified
+const capped = P.sanitize({ fan: "auto", boost: true, cap: 3500000, platform: "Balanced", refresh: 120 })
+assert.strictEqual(P.differs(capped, Object.assign({}, live, { platform: "balanced", capKhz: 3500000 })), false)
+assert.strictEqual(P.differs(capped, Object.assign({}, live, { platform: "balanced", capKhz: 3490000 })), false)
+assert.strictEqual(P.differs(capped, Object.assign({}, live, { platform: "balanced", capKhz: 2000000 })), true)
 
 // helper args and battery rule
-assert.deepStrictEqual(Array.from(P.helperArgs(P.builtin("cooldown"))), ["apply", "max", "off", "reset"])
+assert.deepStrictEqual(Array.from(P.helperArgs(P.builtin("cooldown"))), ["apply", "max", "off", "reset", "power"])
 assert.deepStrictEqual(Array.from(P.helperArgs(P.sanitize({ cap: 3000000 }))), ["apply", "auto", "on", "3000000"])
+assert.deepStrictEqual(Array.from(P.helperArgs(P.sanitize({ cap: 3000000, epp: "balance_power" }))), ["apply", "auto", "on", "3000000", "balance_power"])
+assert.strictEqual(P.differs(P.builtin("balanced"), Object.assign({}, live, { platform: "balanced", epp: "power" })), true)
+assert.strictEqual(P.differs(P.builtin("balanced"), Object.assign({}, live, { platform: "balanced", epp: "balance_performance" })), false)
 assert.strictEqual(P.batteryPlatform("Performance"), "Balanced"); assert.strictEqual(P.batteryPlatform("Quiet"), "Quiet")
 
 // battery maths: 41.5 Wh at 9.4 W -> 4h 25m ; charging 41.5 -> 80% of 70.161 = 56.13 Wh, gap 14.61 Wh at 25 W = 35.05 min

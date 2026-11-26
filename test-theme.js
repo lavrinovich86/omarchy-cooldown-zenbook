@@ -88,6 +88,7 @@ mk(sys, "tokyo-night", { "colors.toml": 'mode = "dark"\nbackground = "#1a1b26"\n
 mk(sys, "vantablack", { "colors.toml": "# c\nbackground = '#000000'   # black\n" })
 mk(sys, "white", { "colors.toml": 'dark_background = "#111111"\nbackground="#ffffff"\n' })
 mk(usr, "tokyo-night", { "colors.toml": 'background = "#222222"\n' })                       // user overlay wins
+mk(usr, "white", { "colors.toml": 'accent = "#00ff00"\n' })                               // partial user overlay falls back to sys
 mk(usr, "old-alacritty", { "alacritty.toml": '[colors.normal]\nbackground = "#999999"\n[colors.primary]\nforeground = "#ffffff"\nbackground = "0x101010"\n' })
 mk(usr, "empty-one", {})
 mk(usr, "weird;rm", { "colors.toml": 'background = "$(touch pwned)"\n' })

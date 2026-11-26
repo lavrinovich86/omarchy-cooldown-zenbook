@@ -60,7 +60,8 @@ def build_row(args):
 def state_dir():
     d = os.environ.get("COOLDOWN_HISTORY_DIR")
     if not d:
-        d = os.path.join(os.path.expanduser("~"), ".local", "state", "omarchy", "riebeklis.cooldown")
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        d = os.path.join(base, "omarchy", "riebeklis.cooldown")
     return d
 
 

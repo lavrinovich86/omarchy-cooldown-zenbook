@@ -32,6 +32,6 @@ omarchy plugin remove riebeklis.cooldown
 - Plugins run unsandboxed inside `omarchy-shell`. Review the code before you enable it.
 - The sudoers rule allows exactly one command (the helper) without a password.
 - Fan Max is a firmware mode of the ASUS driver. This laptop has only Auto and Max.
-- Tests: `node test-*.js` and `bash test-helper.sh` (the helper test needs the real hardware).
+- Tests: `node test-*.js` and `bash test-helper.sh`.
 
 MIT license.

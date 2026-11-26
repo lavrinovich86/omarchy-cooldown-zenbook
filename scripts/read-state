@@ -10,7 +10,7 @@ read -r dmi_product < /sys/class/dmi/id/product_name 2>/dev/null || dmi_product=
 case $dmi_product in *UM3406KA*) echo "model_ok=1" ;; *) echo "model_ok=0" ;; esac
 
 # hwmon indexes change between boots, so chips are matched by their name file.
-temp="" fan_rpm="" fan_mode="" ppt=""
+temp="" gpu_temp="" nvme_temp="" fan_rpm="" fan_mode="" ppt=""
 for h in /sys/class/hwmon/hwmon*; do
   [[ -r $h/name ]] || continue
   read -r n < "$h/name" || continue
@@ -21,23 +21,30 @@ for h in /sys/class/hwmon/hwmon*; do
       read -r fan_rpm < "$h/fan1_input" 2>/dev/null
       read -r fan_mode < "$h/pwm1_enable" 2>/dev/null ;;
     amdgpu)
-      # SoC package power (CPU + iGPU) in microwatts.
-      read -r ppt < "$h/power1_average" 2>/dev/null ;;
+      # SoC package power (CPU + iGPU) in microwatts, plus iGPU edge temp.
+      read -r ppt < "$h/power1_average" 2>/dev/null
+      read -r gpu_temp < "$h/temp1_input" 2>/dev/null ;;
+    nvme)
+      [[ -z $nvme_temp ]] && read -r nvme_temp < "$h/temp1_input" 2>/dev/null ;;
   esac
 done
 
 cpu=/sys/devices/system/cpu/cpufreq
-boost="" maxfreq="" cpumax="" cur=0
+boost="" maxfreq="" cpumax="" epp="" epp_avail="" cur=0
 read -r boost < "$cpu/boost" 2>/dev/null
 read -r maxfreq < "$cpu/policy0/scaling_max_freq" 2>/dev/null
 read -r cpumax < "$cpu/policy0/amd_pstate_max_freq" 2>/dev/null \
   || read -r cpumax < "$cpu/policy0/cpuinfo_max_freq" 2>/dev/null
+read -r epp < "$cpu/policy0/energy_performance_preference" 2>/dev/null
+read -r epp_avail < "$cpu/policy0/energy_performance_available_preferences" 2>/dev/null
 for p in "$cpu"/policy*; do
   read -r f < "$p/scaling_cur_freq" 2>/dev/null || continue
   [[ $f =~ ^[0-9]+$ ]] && (( f > cur )) && cur=$f
 done
 
 echo "temp=$temp"
+echo "gpu_temp=$gpu_temp"
+echo "nvme_temp=$nvme_temp"
 echo "fan_rpm=$fan_rpm"
 echo "fan_mode=$fan_mode"
 echo "ppt_uw=$ppt"
@@ -45,11 +52,64 @@ echo "boost=$boost"
 echo "maxfreq=$maxfreq"
 echo "cpumax=$cpumax"
 echo "curfreq=$cur"
+echo "epp=$epp"
+echo "epp_avail=$epp_avail"
 read -r nominal < /sys/devices/system/cpu/cpu0/acpi_cppc/nominal_freq 2>/dev/null && echo "nominal_mhz=$nominal"
 
-[[ $mode == full ]] || exit 0
-
+# Cheap sysfs reads needed even when the popup is closed (History, Drain alert,
+# auto OLED theme, ambient brightness, kbd idle, bar tooltip, helper install).
 [[ -x /usr/local/libexec/omarchy-cooldown-helper ]] && echo "helper_file=1" || echo "helper_file=0"
+
+b=/sys/class/power_supply/BAT0
+if [[ -d $b ]]; then
+  for k in status capacity power_now energy_now energy_full energy_full_design charge_control_end_threshold; do
+    read -r v < "$b/$k" 2>/dev/null && echo "bat_$k=$v"
+  done
+fi
+for a in /sys/class/power_supply/AC*; do
+  read -r v < "$a/online" 2>/dev/null && { echo "ac_online=$v"; break; }
+done
+
+# USB-C Power Delivery port (first online port, if any)
+for u in /sys/class/power_supply/ucsi-source-psy-*; do
+  [[ -r $u/online ]] || continue
+  read -r on < "$u/online" 2>/dev/null || continue
+  [[ $on == 1 ]] || continue
+  echo "usbc_online=1"
+  read -r v < "$u/usb_type" 2>/dev/null && echo "usbc_type=$v"
+  read -r v < "$u/voltage_now" 2>/dev/null && echo "usbc_voltage_uv=$v"
+  read -r v < "$u/current_now" 2>/dev/null && echo "usbc_current_ua=$v"
+  break
+done
+
+# Platform profile (quiet / balanced / performance)
+read -r v < /sys/firmware/acpi/platform_profile 2>/dev/null && echo "platform=$v"
+
+# Keyboard backlight and panel brightness (needed in lite for kbd idle and ALS)
+read -r v < /sys/class/leds/asus::kbd_backlight/brightness 2>/dev/null && echo "kbd=$v"
+read -r v < /sys/class/leds/asus::kbd_backlight/max_brightness 2>/dev/null && echo "kbd_max=$v"
+for d in /sys/class/backlight/*; do
+  read -r v < "$d/brightness" 2>/dev/null && echo "bl=$v"
+  read -r v < "$d/max_brightness" 2>/dev/null && echo "bl_max=$v"
+  break
+done
+
+# Ambient light sensor (HID ALS via iio)
+for d in /sys/bus/iio/devices/iio:device*; do
+  [[ -r $d/name ]] || continue
+  read -r n < "$d/name" 2>/dev/null || continue
+  [[ $n == als ]] || continue
+  read -r raw < "$d/in_illuminance_raw" 2>/dev/null || break
+  read -r scale < "$d/in_illuminance_scale" 2>/dev/null || scale=1
+  read -r offset < "$d/in_illuminance_offset" 2>/dev/null || offset=0
+  echo "als_raw=$raw"
+  echo "als_scale=$scale"
+  echo "als_offset=$offset"
+  break
+done
+
+[[ $mode == full ]] || exit 0
+echo "full=1"
 
 # Power tweaks: what can be read without root. 1 = in the power-saving state.
 # A value that cannot be read is not printed; the panel then asks the helper.
@@ -97,37 +157,33 @@ for f in /sys/bus/pci/drivers/amdgpu/*/power_dpm_force_performance_level; do
 done
 [[ -x /usr/bin/ryzenadj ]] && echo "ryzenadj_present=1" || echo "ryzenadj_present=0"
 
-# Battery
-b=/sys/class/power_supply/BAT0
-if [[ -d $b ]]; then
-  for k in status capacity power_now energy_now energy_full energy_full_design charge_control_end_threshold; do
-    read -r v < "$b/$k" 2>/dev/null && echo "bat_$k=$v"
-  done
+# Hyprland animations & blur state (1 = off, 0 = on)
+if command -v omarchy-hyprland-animations-off >/dev/null 2>&1; then
+  omarchy-hyprland-animations-off >/dev/null 2>&1 && echo "anim_off=1" || echo "anim_off=0"
 fi
-for a in /sys/class/power_supply/AC*; do
-  read -r v < "$a/online" 2>/dev/null && { echo "ac_online=$v"; break; }
-done
-
-# Platform profile (quiet / balanced / performance)
-read -r v < /sys/firmware/acpi/platform_profile 2>/dev/null && echo "platform=$v"
-
-# Keyboard backlight and panel brightness
-read -r v < /sys/class/leds/asus::kbd_backlight/brightness 2>/dev/null && echo "kbd=$v"
-read -r v < /sys/class/leds/asus::kbd_backlight/max_brightness 2>/dev/null && echo "kbd_max=$v"
-for d in /sys/class/backlight/*; do
-  read -r v < "$d/brightness" 2>/dev/null && echo "bl=$v"
-  read -r v < "$d/max_brightness" 2>/dev/null && echo "bl_max=$v"
-  break
-done
 
 # Built-in display: name, resolution, current rate and the rates offered at that resolution
 if command -v hyprctl >/dev/null 2>&1; then
   hyprctl monitors 2>/dev/null | awk '
-    /^Monitor / { if (found) exit; name=$2; take=(name ~ /^eDP/ || first==""); if (first=="") first=name; if (name ~ /^eDP/) found=1; if (!take) next }
+    /^Monitor / {
+      if (found) exit
+      name=$2
+      take=(name ~ /^eDP/ || first=="")
+      if (first=="") first=name
+      if (name ~ /^eDP/) found=1
+      if (take) { res=""; hz=""; rates=""; delete seen_r }
+      next
+    }
     take && /^[ \t]+[0-9]+x[0-9]+@[0-9.]+ at / { split($1, m, "@"); res=m[1]; hz=m[2]; mon=name }
     take && /availableModes:/ {
-      n=0
-      for (i=2;i<=NF;i++) { split($i, a, "@"); if (a[1]==res) { sub(/Hz$/, "", a[2]); r=int(a[2]+0.5); rates = rates (rates==""?"":",") r } }
+      for (i=2;i<=NF;i++) {
+        split($i, a, "@")
+        if (a[1]==res) {
+          sub(/Hz$/, "", a[2])
+          r=int(a[2]+0.5)
+          if (r > 0 && !seen_r[r]++) rates = rates (rates==""?"":",") r
+        }
+      }
     }
     END { if (mon != "") { print "mon_name=" mon; print "mon_res=" res; print "mon_hz=" int(hz+0.5); print "mon_rates=" rates } }'
 fi

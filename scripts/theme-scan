@@ -42,7 +42,7 @@ timeout 5 omarchy-theme-list 2>/dev/null | while IFS= read -r name; do
   fi
   color=""
   for f in "$usr/$folder/colors.toml" "$sys/$folder/colors.toml"; do
-    [[ -f $f ]] && { color=$(from_colors "$f"); break; }
+    [[ -f $f ]] && { color=$(from_colors "$f"); [[ -n $color ]] && break; }
   done
   if [[ -z $color ]]; then
     for f in "$usr/$folder/alacritty.toml" "$sys/$folder/alacritty.toml"; do

@@ -20,30 +20,28 @@ Column {
 
   function t(key) { return host.i18n.t("sleep." + key) }
   function tf(key, a, b) {
-    var s = t(key)
-    if (a !== undefined) s = s.replace("%1", a)
-    if (b !== undefined) s = s.replace("%2", b)
-    return s
+    var args = [a, b]
+    return String(t(key)).replace(/%([12])/g, function(_, n) {
+      var v = args[parseInt(n, 10) - 1]
+      return v === undefined ? ("%" + n) : String(v)
+    })
   }
   function durText(d) { return d ? tf(d.key, d.a, d.b) : "" }
   function lineText(l) { return l.dur ? tf(l.key, durText(l.dur)) : t(l.key) }
 
+  readonly property bool shown: panel.visible && panel.host.popupOpen === true
   readonly property bool ready: engine !== null && engine.available && engine.values !== null
   readonly property string activeId: ready ? engine.activeId : "custom"
   readonly property bool neverOn: ready && engine.activeId === "never"
   property real nowSec: Date.now() / 1000
 
-  // Refresh when the panel opens, then every 30 s while it is open.
+  // Refresh only while this tab is visible inside an open popup, then every 30 s.
   function refresh() { if (engine) { engine.refresh(); nowSec = Date.now() / 1000 } }
-  Component.onCompleted: if (host.popupOpen) refresh()
-  Connections {
-    target: panel.host
-    function onPopupOpenChanged() { if (panel.host.popupOpen) panel.refresh() }
-  }
+  onShownChanged: if (shown) refresh()
   Timer {
     interval: 30000
     repeat: true
-    running: panel.host.popupOpen === true && panel.engine !== null
+    running: panel.shown && panel.engine !== null
     onTriggered: panel.refresh()   // also moves nowSec on
   }
 
@@ -197,6 +195,7 @@ Column {
   Button {
     text: panel.t("restore")
     bordered: true
+    enabled: panel.engine !== null && !panel.engine.busy && panel.engine.hasOriginal
     opacity: panel.engine && panel.engine.hasOriginal ? 1 : 0.4
     onClicked: if (panel.engine && !panel.engine.busy && panel.engine.hasOriginal) panel.engine.restoreOriginal()
   }

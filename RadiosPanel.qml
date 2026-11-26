@@ -71,19 +71,27 @@ Column {
     run(Radios.bothOffCmds())
   }
 
+  function fmt(tmpl, a, b) {
+    var args = [a, b]
+    return String(tmpl).replace(/%([12])/g, function(_, n) {
+      var v = args[parseInt(n, 10) - 1]
+      return v === undefined ? ("%" + n) : String(v)
+    })
+  }
+
   function wifiDesc() {
     if (st.wifiHard) return t("radios.hardware")
     if (st.wifi === "unknown") return t("radios.unknown")
     if (st.wifi === "off") return t("radios.off")
     if (st.ssid === "") return t("radios.wifi.none")
-    return st.signal >= 0 ? t("radios.wifi.link").arg(st.ssid).arg(st.signal) : st.ssid
+    return st.signal >= 0 ? fmt(t("radios.wifi.link"), st.ssid, st.signal) : st.ssid
   }
   function btDesc() {
     if (st.btHard) return t("radios.hardware")
     if (st.bt === "unknown") return t("radios.unknown")
     if (st.bt === "off") return t("radios.off")
     if (st.btDevices.length === 0) return t("radios.bt.none")
-    return t("radios.bt.link").arg(st.btDevices.join(", "))
+    return fmt(t("radios.bt.link"), st.btDevices.join(", "))
   }
 
   onShownChanged: {

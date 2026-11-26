@@ -61,6 +61,8 @@ Column {
 
   function setTdp(v) {
     if (!usable || !tdpAvailable) return
+    if (v === "default" && tdpSet === "-") return
+    if (v === tdpSet) return
     host.userAction()
     if (v === "default") {
       // The original limits cannot be read on every chip, so hand control back
@@ -70,6 +72,7 @@ Column {
       host.act([host.hlp(["tdp", "release"])])
     } else if (tdpSteps.indexOf(v) >= 0) {
       host.act([host.hlp(["tdp", "set", v])])
+      host.setPref("tdp.active", true)
     } else {
       return
     }
@@ -215,7 +218,6 @@ Column {
         if (!panel.tdpAvailable) return panel.host.i18n.t("tweaks.tdp.missing")
         var t = panel.host.i18n.t("tweaks.tdp.hint")
         if (panel.tdpCurrent !== "-") t += " " + panel.host.i18n.t("tweaks.tdp.now").arg(panel.tdpCurrent)
-        if (panel.tdpRestore === "0") t += " " + panel.host.i18n.t("tweaks.tdp.norestore")
         return t
       }
     }

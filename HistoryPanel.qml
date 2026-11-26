@@ -25,7 +25,7 @@ Column {
   readonly property string readScript:
     decodeURIComponent(Qt.resolvedUrl("scripts/history-read").toString().replace(/^file:\/\//, ""))
 
-  readonly property var rows: History.bucket(hist.rows, 300)
+  readonly property var rows: History.bucket(hist.rows, 400)
   readonly property var tempVals: History.series(rows, "temp")
   readonly property var socVals: History.series(rows, "soc")
   readonly property var drawVals: History.series(rows, "bat", "draw")
@@ -71,7 +71,7 @@ Column {
       onStreamFinished: panel.apply(text)
     }
     onExited: {
-      if (panel.reloadPending) { panel.reloadPending = false; panel.reload() }
+      if (panel.reloadPending) { panel.reloadPending = false; Qt.callLater(panel.reload) }
     }
   }
 

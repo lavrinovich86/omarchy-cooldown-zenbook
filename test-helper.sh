@@ -40,13 +40,15 @@ WB=$F/proc/sys/vm/dirty_writeback_centisecs
 GPU=$F/sys/bus/pci/drivers/amdgpu/0000:63:00.0/power_dpm_force_performance_level
 CPU=$F/sys/devices/system/cpu/cpufreq
 HW=$F/sys/class/hwmon/hwmon3
+DMI=$F/sys/class/dmi/id/product_name
 STATE=$F/run/omarchy-cooldown/tune.state
 
 build() {
   rm -rf "$F"
   mkdir -p "$F/run" "$F/usr/bin" "$F/sys/class/net/wlan9/wireless" "$F/sys/class/net/eth0" \
     "$F/sys/class/net/lo" "${ASPM%/*}" "$HDA" "${NMI%/*}" "${WB%/*}" "${GPU%/*}" \
-    "$F/sys/bus/pci/drivers/amdgpu/module" "$CPU/policy0" "$HW" "$T/var"
+    "$F/sys/bus/pci/drivers/amdgpu/module" "$CPU/policy0" "$HW" "${DMI%/*}" "$T/var"
+  echo "ASUS Zenbook 14 UM3406KA_UM3406KA" > "$DMI"
   echo "[default] performance powersave powersupersave" > "$ASPM"
   local d
   for d in 0000:00:00.0 0000:00:01.0 0000:01:00.0 0000:63:00.0; do mkdir -p "$PCI/$d/power"; done
@@ -59,6 +61,8 @@ build() {
   echo 1 > "$CPU/boost"
   echo 400000 > "$CPU/policy0/cpuinfo_min_freq"; echo 5000000 > "$CPU/policy0/cpuinfo_max_freq"
   echo 5000000 > "$CPU/policy0/scaling_max_freq"
+  echo "default performance balance_performance balance_power power" > "$CPU/policy0/energy_performance_available_preferences"
+  echo "balance_performance" > "$CPU/policy0/energy_performance_preference"
   echo asus > "$HW/name"; echo 2 > "$HW/pwm1_enable"
   echo off > "$T/var/wifi"; : > "$T/var/iw.log"; : > "$T/var/ryzenadj.log"
   rm -f "$T/var/ryzen-broken"
@@ -114,17 +118,29 @@ EOF
 
 # ---- existing verbs still work ---------------------------------------------
 build
-eq "version" "$("$H" version)" 3
+eq "version" "$("$H" version)" 5
 eq "check" "$("$H" check)" ok
+# wrong laptop model: version still answers, everything else is refused
+echo "ThinkPad X1 Carbon" > "$DMI"
+eq "version on other model" "$("$H" version)" 5
+rej check; rej fan max; rej boost off; rej tune status
+echo "ASUS Zenbook 14 UM3406KA_UM3406KA" > "$DMI"
 run fan max;            eq "fan max" "$(val "$HW/pwm1_enable")" 0
 run fan auto;           eq "fan auto" "$(val "$HW/pwm1_enable")" 2
 run boost off;          eq "boost off" "$(val "$CPU/boost")" 0
 run maxfreq 3000000;    eq "maxfreq" "$(val "$CPU/policy0/scaling_max_freq")" 3000000
 run maxfreq reset;      eq "maxfreq reset" "$(val "$CPU/policy0/scaling_max_freq")" 5000000
+run epp power;          eq "epp power" "$(val "$CPU/policy0/energy_performance_preference")" power
+run epp balance_power;  eq "epp balance_power" "$(val "$CPU/policy0/energy_performance_preference")" balance_power
+rej epp bogus; rej epp; rej epp power extra; rej epp "power;id"
 run apply max on 2500000
 eq "apply fan" "$(val "$HW/pwm1_enable")" 0
 eq "apply boost" "$(val "$CPU/boost")" 1
 eq "apply maxfreq" "$(val "$CPU/policy0/scaling_max_freq")" 2500000
+eq "apply 4-arg leaves epp" "$(val "$CPU/policy0/energy_performance_preference")" balance_power
+run apply auto on 3000000 performance
+eq "apply 5-arg sets epp" "$(val "$CPU/policy0/energy_performance_preference")" performance
+rej apply auto on 3000000 bogus; rej apply auto on 3000000 power extra
 rej fan loud; rej boost maybe; rej maxfreq 100; rej apply max on; rej nosuchverb; rej
 [[ -e $F/run/omarchy-cooldown ]] && bad "old verbs created the state dir" || ok
 

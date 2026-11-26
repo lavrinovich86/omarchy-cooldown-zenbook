@@ -6,6 +6,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Profiles.js" as Profiles
+import "Ambient.js" as Ambient
 
 BarWidget {
   id: root
@@ -21,7 +22,7 @@ BarWidget {
   readonly property string pluginDir: Quickshell.env("HOME") + "/.config/omarchy/plugins/riebeklis.cooldown"
   readonly property string readScript: pluginDir + "/scripts/read-state"
   readonly property string helper: "/usr/local/libexec/omarchy-cooldown-helper"
-  readonly property int helperVersion: 3
+  readonly property int helperVersion: 5
   readonly property string installCmd: "sudo " + pluginDir + "/helper/install.sh"
   readonly property string profilesPath:
     (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/riebeklis.cooldown/profiles.json"
@@ -33,7 +34,10 @@ BarWidget {
   readonly property int historyLen: 60
 
   // ---- Live machine state (-1 / 0 / "" = not read yet) --------------------
+  signal stateRead()
   property int tempC: -1
+  property int gpuTempC: -1
+  property int nvmeTempC: -1
   property int fanRpm: -1
   property int fanMode: -1          // 2 = auto, 0 = max
   property int boostState: -1       // 1 = on, 0 = off
@@ -41,6 +45,8 @@ BarWidget {
   property int cpuMaxKhz: 0
   property int curFreqKhz: 0
   property int nominalMhz: 0
+  property string epp: ""
+  property var eppAvail: []
   property real socW: -1
   property string platform: ""      // quiet | balanced | performance
   property string batStatus: ""
@@ -51,10 +57,16 @@ BarWidget {
   property real batDesignWh: -1
   property int batLimit: -1
   property int acOnline: -1
+  property bool usbcOnline: false
+  property string usbcType: ""
+  property real usbcCurrentA: -1
+  property real usbcVoltageV: -1
   property int kbdLevel: -1
   property int kbdMax: 3
   property int blRaw: -1
   property int blMax: 0
+  property real alsLux: -1
+  property int animOff: -1          // 1 = off, 0 = on, -1 = unknown
   property string monName: ""
   property string monRes: ""
   property int monHz: 0
@@ -110,7 +122,7 @@ BarWidget {
   property bool procWarm: false
   property string killConfirm: ""
 
-  function close() { popupOpen = false; saving = false; confirmDeleteId = "" }
+  function close() { popupOpen = false; saving = false; confirmDeleteId = ""; killConfirm = "" }
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -149,6 +161,13 @@ BarWidget {
   readonly property color dim: Qt.darker(Commons.Color.popups.text, 1.5)
 
   // ---- Formatting ---------------------------------------------------------
+  function fmt(tmpl, a, b, c) {
+    var args = [a, b, c]
+    return String(tmpl).replace(/%([1-3])/g, function(_, n) {
+      var v = args[parseInt(n, 10) - 1]
+      return v === undefined ? ("%" + n) : String(v)
+    })
+  }
   function fmtTemp(c) { return c < 0 ? "—" : c + "°C" }
   function fmtRpm(r) { return r < 0 ? "—" : (r === 0 ? strings.t("rpm.off") : r + " rpm") }
   function fmtGhz(k) { return k <= 0 ? "—" : (Math.round(k / 100000) / 10).toFixed(1) + " GHz" }
@@ -201,6 +220,23 @@ BarWidget {
   readonly property string statusLine:
     fmtTemp(tempC) + "  ·  " + fmtRpm(fanRpm) + "  ·  " + fmtGhz(curFreqKhz)
 
+  readonly property string sensorLine: {
+    var parts = []
+    if (gpuTempC >= 0) parts.push(strings.t("sensors.gpu").arg(fmtTemp(gpuTempC)))
+    if (nvmeTempC >= 0) parts.push(strings.t("sensors.nvme").arg(fmtTemp(nvmeTempC)))
+    if (acOnline === 1 && usbcOnline) {
+      var mode = usbcType !== "" ? usbcType : "PD"
+      if (usbcVoltageV > 0 && usbcCurrentA > 0) {
+        parts.push(strings.t("sensors.usbc.w").arg(mode).arg(Math.round(usbcVoltageV * usbcCurrentA)))
+      } else if (usbcCurrentA > 0) {
+        parts.push(strings.t("sensors.usbc.a").arg(mode).arg((Math.round(usbcCurrentA * 10) / 10).toFixed(1)))
+      } else {
+        parts.push(strings.t("sensors.usbc").arg(mode))
+      }
+    }
+    return parts.join("  ·  ")
+  }
+
   // ---- Profiles -----------------------------------------------------------
   function findProfile(id) {
     if (!id) return null
@@ -210,28 +246,51 @@ BarWidget {
     return null
   }
   readonly property var activeP: findProfile(activeProfile)
+  onActivePChanged: if (typeof profileDrop !== "undefined" && profileDrop) profileDrop.value = activeP ? activeProfile : ""
   readonly property bool activeIsCustom: activeProfile.indexOf("c:") === 0 && activeP !== null
   readonly property var liveSettings: ({
     fan: fanIsMax ? "max" : "auto",
     boost: boostState === 1,
     capKhz: capKhz,
     platform: platform,
+    onBattery: onBatteryNow,
     refresh: monHz,
     kbd: kbdName,
-    brightness: blPct
+    brightness: blPct,
+    epp: epp
   })
   readonly property bool modified:
     activeP !== null && boostState >= 0 && platform !== "" && Profiles.differs(activeP, liveSettings)
 
-  readonly property var profileOptions: {
+  readonly property var chargerProfileOptions: {
     var list = []
-    if (!activeP) list.push({ value: "", label: strings.t("profile.none") })
     for (var i = 0; i < Profiles.BUILTIN.length; i++)
       list.push({ value: Profiles.BUILTIN[i].id, label: strings.t("profile." + Profiles.BUILTIN[i].id) })
     for (var j = 0; j < customProfiles.length; j++)
       list.push({ value: customProfiles[j].id, label: strings.t("profile.custom").arg(customProfiles[j].name) })
     return list
   }
+  readonly property var profileOptions: {
+    var list = []
+    if (!activeP) list.push({ value: "", label: strings.t("profile.none") })
+    return list.concat(chargerProfileOptions)
+  }
+
+  function profileLabel(id) {
+    var p = findProfile(id)
+    if (!p) return id
+    return id.indexOf("c:") === 0 ? p.name : strings.t("profile." + id)
+  }
+  readonly property string chargerBatId: {
+    var v = String(getPref("charger.bat", "saver"))
+    return findProfile(v) ? v : "saver"
+  }
+  readonly property string chargerAcId: {
+    var v = String(getPref("charger.ac", "balanced"))
+    return findProfile(v) ? v : "balanced"
+  }
+  onChargerBatIdChanged: if (typeof batDrop !== "undefined" && batDrop) batDrop.value = chargerBatId
+  onChargerAcIdChanged: if (typeof acDrop !== "undefined" && acDrop) acDrop.value = chargerAcId
 
   function profileHint(id) {
     if (!id) return ""
@@ -243,6 +302,7 @@ BarWidget {
   // Each item is { k: "h" | "u", c: [argv...] }: "h" goes through the root
   // helper, "u" runs as the normal user.
   property var queue: []
+  property string currentKind: ""
   readonly property bool busy: queue.length > 0 || actionProc.running
 
   function hlp(args) { return { k: "h", c: args } }
@@ -257,6 +317,7 @@ BarWidget {
     if (actionProc.running || queue.length === 0) return
     var next = queue[0]
     queue = queue.slice(1)
+    currentKind = next.k
     actionProc.command = next.k === "h" ? ["sudo", "-n", helper].concat(next.c) : next.c
     actionProc.running = true
   }
@@ -287,6 +348,7 @@ BarWidget {
 
   function setBoost(on) { userAction(); act([hlp(["boost", on ? "on" : "off"])]) }
   function setMaxFreq(khz) { userAction(); act([hlp(["maxfreq", khz > 0 ? String(khz) : "reset"])]) }
+  function setEpp(pref) { userAction(); act([hlp(["epp", pref])]) }
 
   // asusctl: "profile set <name>" switches the profile in use right now, while
   // -a / -b store the profile for AC and for battery. ORDER MATTERS: asusd
@@ -315,47 +377,75 @@ BarWidget {
   }
   function setBrightness(pct) {
     userAction()
+    ambientEngine.noteManual()
+    act([usr(["brightnessctl", "-c", "backlight", "set", Math.max(5, Math.min(100, Math.round(pct))) + "%"])])
+  }
+  function setBrightnessAuto(pct) {
     act([usr(["brightnessctl", "-c", "backlight", "set", Math.max(5, Math.min(100, Math.round(pct))) + "%"])])
   }
   // asusctl has no keyboard light interface on this model ("No aura interface
   // found", yet it exits 0), so the level goes through brightnessctl instead.
   function kbdValue(level) { return Math.max(0, ["off", "low", "med", "high"].indexOf(level)) }
   function setKbd(level) { userAction(); act([usr(["brightnessctl", "-d", "asus::kbd_backlight", "set", String(kbdValue(level))])]) }
+  function setKbdAuto(levelInt) { act([usr(["brightnessctl", "-d", "asus::kbd_backlight", "set", String(Math.max(0, Math.min(3, Math.round(levelInt))))])]) }
   function setLimit(n) { userAction(); act([usr(["asusctl", "battery", "limit", String(Math.max(20, Math.min(100, Math.round(n))))])]) }
+  function setOneshot() { userAction(); act([usr(["asusctl", "battery", "oneshot"])]) }
+  function setAnimations(on) { userAction(); act([usr(["omarchy-toggle-animations", on ? "on" : "off"])]) }
 
   // ---- Profiles: apply, save, delete --------------------------------------
   function applyProfile(id) {
     var p = findProfile(id)
     if (!p) return
     message = ""
-    var items = platformItems(p.platform)
+    var prev = activeP
+    var releaseTdp = helperOk && p.tdp === 0 && getPref("tdp.active", false) === true
+    // Platform profile goes first: applying it makes the firmware set its own
+    // power limits and resets the fan to Auto, so helperArgs(p) and any
+    // RyzenAdj limit run after it. When handing back TDP, cycle through another
+    // platform first without restoring the old fan mode (helperArgs sets it).
+    var items = releaseTdp ? tdpHandBack(p.platform, false) : platformItems(p.platform)
     if (helperOk) items.push(hlp(Profiles.helperArgs(p)))
     else message = strings.t("error.helper")
     if (p.refresh > 0 && p.refresh !== monHz && monRates.indexOf(p.refresh) >= 0 && monName !== "")
       items.push(usr(["omarchy", "hyprland", "monitor", "resolution", "--monitor", monName, monRes + "@" + p.refresh]))
     if (p.kbd !== "") items.push(usr(["brightnessctl", "-d", "asus::kbd_backlight", "set", String(kbdValue(p.kbd))]))
-    if (p.brightness >= 0) items.push(usr(["brightnessctl", "-c", "backlight", "set", p.brightness + "%"]))
+    if (p.brightness >= 0) {
+      ambientEngine.noteManual()
+      items.push(usr(["brightnessctl", "-c", "backlight", "set", p.brightness + "%"]))
+    }
 
-    // Extras. The platform items above come first on purpose: applying a
-    // platform profile makes the firmware set its own power limits, so a
-    // RyzenAdj limit has to be set after it.
-    var prev = activeP
+    if (p.noAnimations) {
+      if (animOff === 0) {
+        items.push(usr(["omarchy-toggle-animations", "off"]))
+        setPref("anim.saved", true)
+      }
+    } else if (prev && prev.noAnimations && getPref("anim.saved", false) === true) {
+      items.push(usr(["omarchy-toggle-animations", "on"]))
+      setPref("anim.saved", false)
+    }
+
     if (helperOk) {
       if (p.squeeze) items.push(hlp(["tune", "all", "on"]))
       else if (prev && prev.squeeze) items.push(hlp(["tune", "all", "off"]))
       if (p.tdp > 0) {
         items.push(hlp(["tdp", "set", String(p.tdp)]))
         setPref("tdp.active", true)
-      } else if (getPref("tdp.active", false) === true) {
-        items = items.concat(tdpHandBack(p.platform))
+      } else if (releaseTdp) {
         items.push(hlp(["tdp", "release"]))
         setPref("tdp.active", false)
       }
     }
-    if (p.theme) themeEngine.applySaver()
-    else if (prev && prev.theme) themeEngine.restore()
+    if (p.theme) {
+      if (String(getPref("theme.saver", "")) !== "") themeEngine.applySaver()
+    } else if (prev && prev.theme) {
+      themeEngine.restore()
+    }
     if (p.sleep === "battery") sleepEngine.applyBatteryPreset()
     else if (p.sleep === "balanced") sleepEngine.applyBalancedPreset()
+    else if (prev && prev.sleep === "battery") {
+      if (sleepEngine.hasOriginal) sleepEngine.restoreOriginal()
+      else sleepEngine.applyBalancedPreset()
+    }
 
     autoEngaged = false
     autoSuppressed = false
@@ -368,20 +458,23 @@ BarWidget {
   // read back on this chip, so instead the platform profile is re-applied
   // (a different one first, so it is really sent again), which makes the
   // firmware set its own limits. Measured: 10 W limit, back to 15 W.
-  function tdpHandBack(platformName) {
+  function tdpHandBack(platformName, keepFanMax) {
     var cur = platformName === "Performance" || platformName === "Balanced" ? platformName : "Quiet"
     var other = cur === "Balanced" ? "Quiet" : "Balanced"
     var bat = Profiles.batteryPlatform(cur)
+    var restoreMax = keepFanMax === undefined ? fanIsMax : keepFanMax
     var items = [usr(["asusctl", "profile", "set", other]),
                  usr(["asusctl", "profile", "set", "-b", bat]),
                  usr(["asusctl", "profile", "set", "-a", cur]),
                  usr(["asusctl", "profile", "set", onBatteryNow ? bat : cur])]
-    if (fanIsMax && helperOk) items.push(hlp(["fan", "max"]))
+    if (restoreMax && helperOk) items.push(hlp(["fan", "max"]))
     return items
   }
   function tdpDefault() {
-    var cur = platform === "performance" ? "Performance" : platform === "balanced" ? "Balanced" : "Quiet"
-    act(tdpHandBack(cur))
+    var cur = (activeP && onBatteryNow && activeP.platform === "Performance" && platform === "balanced")
+      ? "Performance"
+      : (platform === "performance" ? "Performance" : platform === "balanced" ? "Balanced" : "Quiet")
+    act(tdpHandBack(cur, fanIsMax))
     setPref("tdp.active", false)
   }
 
@@ -394,13 +487,22 @@ BarWidget {
       cap: capKhz,
       platform: platform === "quiet" ? "Quiet" : platform === "performance" ? "Performance" : "Balanced",
       refresh: monHz,
-      kbd: kbdName,
-      brightness: blPct
+      kbd: kbdLevel >= 0 ? kbdName : "",
+      brightness: blPct,
+      epp: epp
     })
+    var targetId = "c:" + name
+    var saved = false
+    for (var i = 0; i < next.length; i++) if (next[i].id === targetId) { saved = true; break }
+    if (!saved) {
+      message = strings.t("profile.limit")
+      return
+    }
+    message = ""
     customProfiles = next
     lastProfilesText = Profiles.serializeCustom(next)
     writeProfiles()
-    activeProfile = "c:" + name
+    activeProfile = targetId
     saving = false
     saveState()
   }
@@ -432,6 +534,7 @@ BarWidget {
   }
 
   function saveState() {
+    if (!stateLoaded) return
     var t = Profiles.serializeState({
       active: activeProfile, autoCool: autoCool, autoEngaged: autoEngaged,
       autoSwitch: autoSwitch, boot: savedBoot, prefs: prefs
@@ -483,7 +586,8 @@ BarWidget {
   property double coolSinceMs: 0
   readonly property int releaseHoldMs: 60000
   function runAutoRelease() {
-    var limit = Number(getPref("fan.release.c", 55))
+    var rawLimit = Number(getPref("fan.release.c", 55))
+    var limit = isFinite(rawLimit) ? Math.max(40, Math.min(80, rawLimit)) : 55
     if (!getPref("fan.release.on", true) || !helperOk || tempC < 0 || fanMode !== 0 || !isOwner() || tempC >= limit) {
       coolSinceMs = 0
       return
@@ -517,7 +621,7 @@ BarWidget {
     interval: 3000
     onTriggered: {
       if (root.autoSwitch && root.isOwner() && root.stateLoaded)
-        root.applyProfile(UPower.onBattery ? "saver" : "balanced")
+        root.applyProfile(UPower.onBattery ? root.chargerBatId : root.chargerAcId)
     }
   }
 
@@ -533,6 +637,11 @@ BarWidget {
     var profilesText = ""
     var stateText = ""
     var rates = []
+    var gotUsbc = false
+    var gotAls = false
+    var alsRaw = ""
+    var alsScale = "1"
+    var alsOffset = "0"
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i]
       var eq = line.indexOf("=")
@@ -543,6 +652,8 @@ BarWidget {
       switch (k) {
       case "model_ok": modelOk = n === 1; break
       case "temp": if (!isNaN(n)) tempC = Math.round(n / 1000); break
+      case "gpu_temp": if (!isNaN(n)) gpuTempC = Math.round(n / 1000); break
+      case "nvme_temp": if (!isNaN(n)) nvmeTempC = Math.round(n / 1000); break
       case "fan_rpm": if (!isNaN(n)) fanRpm = n; break
       case "fan_mode": if (!isNaN(n)) fanMode = n; break
       case "ppt_uw": socW = isNaN(n) ? -1 : n / 1000000; break
@@ -551,7 +662,14 @@ BarWidget {
       case "cpumax": if (!isNaN(n)) cpuMaxKhz = n; break
       case "curfreq": if (!isNaN(n)) curFreqKhz = n; break
       case "nominal_mhz": if (!isNaN(n)) nominalMhz = n; break
-      case "helper_file": helperFile = n === 1; full = true; break
+      case "epp": epp = /^[a-z_]{1,24}$/.test(v) ? v : ""; break
+      case "epp_avail":
+        eppAvail = v.split(/\s+/).filter(function(x) {
+          return x === "power" || x === "balance_power" || x === "balance_performance" || x === "performance"
+        })
+        break
+      case "helper_file": helperFile = n === 1; break
+      case "full": full = n === 1; break
       case "bat_status": batStatus = v; break
       case "bat_capacity": if (!isNaN(n)) batPct = n; break
       case "bat_power_now": if (!isNaN(n)) batW = n / 1000000; break
@@ -560,11 +678,22 @@ BarWidget {
       case "bat_energy_full_design": if (!isNaN(n)) batDesignWh = n / 1000000; break
       case "bat_charge_control_end_threshold": if (!isNaN(n)) batLimit = n; break
       case "ac_online": if (!isNaN(n)) acOnline = n; break
+      case "usbc_online": if (n === 1) gotUsbc = true; break
+      case "usbc_type":
+        var tm = /\[([A-Za-z0-9_+-]{1,12})\]/.exec(v)
+        usbcType = tm ? tm[1] : ""
+        break
+      case "usbc_voltage_uv": usbcVoltageV = isNaN(n) || n <= 0 ? -1 : n / 1000000; break
+      case "usbc_current_ua": usbcCurrentA = isNaN(n) || n <= 0 ? -1 : n / 1000000; break
       case "platform": platform = v; break
       case "kbd": if (!isNaN(n)) kbdLevel = n; break
       case "kbd_max": if (!isNaN(n)) kbdMax = n; break
       case "bl": if (!isNaN(n)) blRaw = n; break
       case "bl_max": if (!isNaN(n)) blMax = n; break
+      case "als_raw": alsRaw = v; gotAls = true; break
+      case "als_scale": alsScale = v; break
+      case "als_offset": alsOffset = v; break
+      case "anim_off": if (n === 0 || n === 1) animOff = n; break
       case "mon_name": monName = /^[A-Za-z0-9_-]{1,20}$/.test(v) ? v : ""; break
       case "mon_res": monRes = /^[0-9]{3,5}x[0-9]{3,5}$/.test(v) ? v : ""; break
       case "mon_hz": if (!isNaN(n)) monHz = n; break
@@ -577,6 +706,9 @@ BarWidget {
       case "boot_id": bootId = v; break
       }
     }
+    usbcOnline = gotUsbc
+    if (!gotUsbc) { usbcType = ""; usbcVoltageV = -1; usbcCurrentA = -1 }
+    if (gotAls) alsLux = Ambient.luxFrom(alsRaw, alsScale, alsOffset)
 
     if (batStatus === "Discharging" && batW > 0) {
       var buf = drawBuf.concat([batW])
@@ -594,7 +726,7 @@ BarWidget {
     if (full) {
       // Adopt the files only when they changed, and never while a local write
       // is in flight, so a stale read cannot undo what the user just saved.
-      var guard = Date.now() - lastLocalWriteMs < staleGuardMs
+      var guard = stateLoaded && (Date.now() - lastLocalWriteMs < staleGuardMs)
       if (!guard && profilesText !== lastProfilesText && !profilesProc.running && pendingProfiles === "") {
         lastProfilesText = profilesText
         customProfiles = Profiles.parseCustom(profilesText)
@@ -609,19 +741,31 @@ BarWidget {
         savedBoot = s.boot
         prefs = s.prefs
       }
-      stateLoaded = true
+      if (!guard) stateLoaded = true
     }
     runAutoCool()
     runAutoRelease()
     maybeStartup()
+    stateRead()
   }
 
   // ---- Processes ----------------------------------------------------------
+  property bool readPending: false
+  property bool readPendingFull: false
+
   Process {
     id: readProc
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.parse(text)
+    }
+    onExited: {
+      if (root.readPending) {
+        var wantFull = root.readPendingFull
+        root.readPending = false
+        root.readPendingFull = false
+        Qt.callLater(function() { root.readNow(wantFull) })
+      }
     }
   }
 
@@ -649,10 +793,16 @@ BarWidget {
       }
     }
     onExited: function(code) {
+      var failedKind = root.currentKind
+      root.currentKind = ""
       if (code !== 0) {
-        root.queue = []
-        // Do not guess: ask the helper again rather than assuming it vanished.
-        if (!checkProc.running) checkProc.running = true
+        // Only drop queued helper calls when a helper call failed (e.g. helper
+        // missing); keep unrelated user commands queued by other controls.
+        if (failedKind === "h") {
+          root.queue = root.queue.filter(function(item) { return item.k !== "h" })
+          // Do not guess: ask the helper again rather than assuming it vanished.
+          if (!checkProc.running) checkProc.running = true
+        }
       }
       root.readNow()
       Qt.callLater(root.pump)
@@ -744,9 +894,14 @@ BarWidget {
 
   function fmtMem(mb) { return mb >= 1024 ? (Math.round(mb / 102.4) / 10).toFixed(1) + " GB" : mb + " MB" }
 
-  function readNow() {
-    if (readProc.running) return
-    readProc.command = [readScript, (popupOpen || !stateLoaded) ? "full" : "lite"]
+  function readNow(forceFull) {
+    var wantFull = forceFull === true || popupOpen || !stateLoaded
+    if (readProc.running) {
+      readPending = true
+      if (wantFull) readPendingFull = true
+      return
+    }
+    readProc.command = [readScript, wantFull ? "full" : "lite"]
     readProc.running = true
   }
 
@@ -754,15 +909,17 @@ BarWidget {
     if (!checkProc.running) checkProc.running = true
   }
 
+  onTabChanged: if (typeof scroller !== "undefined" && scroller) scroller.contentY = 0
   onPopupOpenChanged: {
     if (popupOpen) {
-      readNow()
+      if (typeof scroller !== "undefined" && scroller) scroller.contentY = 0
+      readNow(true)
       if (!helperOk) recheckHelper()
     }
   }
 
   Timer {
-    interval: root.popupOpen ? 2000 : (root.autoCool ? 5000 : 15000)
+    interval: root.popupOpen ? 2000 : ((root.autoCool || ambientEngine.enabled) ? 5000 : 15000)
     running: true
     repeat: true
     triggeredOnStart: true
@@ -792,6 +949,8 @@ BarWidget {
   AlertsEngine { host: root }
   ThemeEngine { id: themeEngine; host: root }
   SleepEngine { id: sleepEngine; host: root }
+  AmbientEngine { id: ambientEngine; host: root }
+  KbdIdleEngine { id: kbdIdleEngine; host: root }
 
   // ---- Bar button ---------------------------------------------------------
   function barPressed(mouseButton) {
@@ -807,8 +966,9 @@ BarWidget {
   // a normal icon slot. Putting the text inside the icon button pushed the
   // glyph against the next widget, because the icon button corrects the
   // glyph's position for the icon alone.
-  Row {
+  Grid {
     id: barRow
+    columns: root.vertical ? 1 : 3
     spacing: root.vertical ? 0 : -Style.space(3)
 
     WidgetButton {
@@ -832,7 +992,7 @@ BarWidget {
 
     // Breathing room before the next bar widget (the keyboard layout label has
     // no left padding of its own).
-    Item { width: root.vertical ? 0 : Style.space(3); height: 1 }
+    Item { visible: !root.vertical; width: Style.space(3); height: 1 }
   }
 
   // ---- Panel --------------------------------------------------------------
@@ -845,10 +1005,19 @@ BarWidget {
     contentWidth: popup.fittedContentWidth(Style.space(400))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(7)
+    Flickable {
+      id: scroller
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: column.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: contentHeight > height
+
+      Column {
+        id: column
+        width: scroller.width
+        spacing: Style.space(7)
 
       // -- Hero: the numbers you came to look at ---------------------------
       PanelHero {
@@ -897,6 +1066,12 @@ BarWidget {
             minSpan: 30
           }
         }
+      }
+      Hint {
+        width: parent.width
+        visible: root.sensorLine !== ""
+        text: root.sensorLine
+        font.pixelSize: Style.font.caption
       }
 
       // -- Battery bar and the watt calculation ----------------------------
@@ -1151,6 +1326,23 @@ BarWidget {
           visible: root.boostState === 0
           text: strings.t("cpu.capnote").arg(root.nominalMhz > 0 ? root.fmtGhz(root.nominalMhz * 1000) : "its base speed")
         }
+        Hint { width: parent.width; text: strings.t("cpu.epp"); visible: root.eppAvail.length > 0 }
+        ButtonGroup {
+          visible: root.eppAvail.length > 0
+          focusable: false
+          options: {
+            var order = ["power", "balance_power", "balance_performance", "performance"]
+            var list = []
+            for (var i = 0; i < order.length; i++) {
+              if (root.eppAvail.indexOf(order[i]) >= 0)
+                list.push({ value: order[i], label: strings.t("cpu.epp." + order[i]) })
+            }
+            return list
+          }
+          value: root.epp
+          onChanged: function(v) { if (v !== root.epp) root.setEpp(v) }
+        }
+        Hint { width: parent.width; visible: root.eppAvail.length > 0; text: strings.t("cpu.epp.hint") }
       }
 
       Column {
@@ -1183,9 +1375,30 @@ BarWidget {
         SwitchRow {
           width: parent.width
           label: strings.t("power.autoswitch")
-          description: strings.t("power.autoswitch.desc")
+          description: root.fmt(strings.t("power.autoswitch.desc.pair"), root.profileLabel(root.chargerBatId), root.profileLabel(root.chargerAcId))
           checked: root.autoSwitch
           onClicked: root.setAutoSwitch(!root.autoSwitch)
+        }
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+          visible: root.autoSwitch
+          Dropdown {
+            id: batDrop
+            width: (parent.width - parent.spacing) / 2
+            label: strings.t("power.autoswitch.bat")
+            options: root.chargerProfileOptions
+            value: root.chargerBatId
+            onChanged: function(v) { if (v !== "") root.setPref("charger.bat", v) }
+          }
+          Dropdown {
+            id: acDrop
+            width: (parent.width - parent.spacing) / 2
+            label: strings.t("power.autoswitch.ac")
+            options: root.chargerProfileOptions
+            value: root.chargerAcId
+            onChanged: function(v) { if (v !== "") root.setPref("charger.ac", v) }
+          }
         }
 
         PanelSectionHeader { text: strings.t("power.limit").toUpperCase() }
@@ -1222,6 +1435,18 @@ BarWidget {
           ]
           value: String(root.batLimit)
           onChanged: function(v) { root.setLimit(parseInt(v, 10)) }
+        }
+        Button {
+          text: strings.t("power.oneshot")
+          bordered: true
+          focusable: false
+          visible: root.batLimit > 0 && root.batLimit < 100
+          onClicked: root.setOneshot()
+        }
+        Hint {
+          width: parent.width
+          visible: root.batLimit > 0 && root.batLimit < 100
+          text: strings.t("power.oneshot.hint")
         }
         Hint { width: parent.width; text: strings.t("power.limit.hint") }
 
@@ -1273,6 +1498,23 @@ BarWidget {
             font.bold: true
           }
         }
+        SwitchRow {
+          width: parent.width
+          visible: root.alsLux >= 0
+          label: strings.t("display.als")
+          description: ambientEngine.enabled && ambientEngine.paused
+            ? strings.t("display.als.paused").arg(Ambient.formatLux(root.alsLux))
+            : strings.t("display.als.desc").arg(Ambient.formatLux(root.alsLux))
+          checked: ambientEngine.enabled
+          onClicked: root.setPref("als.auto", !ambientEngine.enabled)
+        }
+        Button {
+          text: strings.t("display.als.resume")
+          bordered: true
+          focusable: false
+          visible: root.alsLux >= 0 && ambientEngine.enabled && ambientEngine.paused
+          onClicked: { ambientEngine.reset(); ambientEngine.evaluate() }
+        }
 
         PanelSectionHeader { text: strings.t("display.keyboard").toUpperCase() }
         ButtonGroup {
@@ -1285,6 +1527,34 @@ BarWidget {
           ]
           value: root.kbdLevel >= 0 ? root.kbdName : ""
           onChanged: function(v) { if (v !== root.kbdName) root.setKbd(v) }
+        }
+        SwitchRow {
+          width: parent.width
+          label: strings.t("display.kbd.idle")
+          description: strings.t("display.kbd.idle.desc").arg(kbdIdleEngine.timeoutSec)
+          checked: kbdIdleEngine.enabledOn
+          onClicked: root.setPref("kbd.idle.on", !kbdIdleEngine.enabledOn)
+        }
+        ButtonGroup {
+          visible: kbdIdleEngine.enabledOn
+          focusable: false
+          options: [
+            { value: "15", label: "15 s" },
+            { value: "30", label: "30 s" },
+            { value: "60", label: "60 s" },
+            { value: "120", label: "120 s" }
+          ]
+          value: String(kbdIdleEngine.timeoutSec)
+          onChanged: function(v) { root.setPref("kbd.idle.sec", parseInt(v, 10)) }
+        }
+
+        SwitchRow {
+          width: parent.width
+          visible: root.animOff >= 0
+          label: strings.t("display.animations")
+          description: strings.t("display.animations.desc")
+          checked: root.animOff === 0
+          onClicked: root.setAnimations(root.animOff === 1)
         }
 
         ThemePanel { host: root; engine: themeEngine; width: parent.width }
@@ -1370,7 +1640,7 @@ BarWidget {
               Label {
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width - termBtn.width - forceBtn.width - cancelBtn.width - parent.spacing * 3
-                text: strings.t("apps.confirm").arg(appRow.modelData.name).arg(appRow.modelData.count)
+                text: root.fmt(strings.t("apps.confirm"), appRow.modelData.name, appRow.modelData.count)
                 wrapMode: Text.NoWrap
                 elide: Text.ElideRight
               }
@@ -1407,6 +1677,7 @@ BarWidget {
         text: root.message
         color: Commons.Color.urgent
         font.pixelSize: Style.font.bodySmall
+      }
       }
     }
   }

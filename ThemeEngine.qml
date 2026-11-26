@@ -27,6 +27,7 @@ Item {
   property string step: ""        // "current" | "list" | "set" | ""
   property string queued: ""      // one request that arrived while busy
   property string curName: ""
+  property string prevApplied: ""
   property var decision: null
   property string lastError: ""
   readonly property bool busy: step !== ""
@@ -98,6 +99,7 @@ Item {
     decision = d
     if (d.action === "apply") {
       // Remember where to return to before changing anything, but only on the way in.
+      prevApplied = s.applied
       if (d.setPrevious) host.setPref("theme.previous", curName)
       host.setPref("theme.active", true)
       host.setPref("theme.applied", d.target)
@@ -109,6 +111,12 @@ Item {
     setProc.running = true
   }
 
+  function rollbackApply(d) {
+    if (!d || d.action !== "apply") return
+    host.setPref("theme.applied", prevApplied)
+    if (d.setPrevious) host.setPref("theme.active", false)
+  }
+
   function setExited(code) {
     if (step !== "set") return
     var d = decision
@@ -118,7 +126,7 @@ Item {
       return
     }
     // The change failed: undo what apply recorded, keep saver mode as it was.
-    if (d.action === "apply" && d.setPrevious) host.setPref("theme.active", false)
+    rollbackApply(d)
     fail(t("theme.err.set"))
   }
 
@@ -138,7 +146,16 @@ Item {
   // A command that never answers must not leave the engine stuck busy.
   Timer {
     id: watchdog
-    onTriggered: { if (engine.busy) engine.fail(engine.t("theme.err.timeout")) }
+    onTriggered: {
+      if (!engine.busy) return
+      var wasSet = engine.step === "set"
+      var d = engine.decision
+      curProc.running = false
+      listProc.running = false
+      setProc.running = false
+      if (wasSet) engine.rollbackApply(d)
+      engine.fail(engine.t("theme.err.timeout"))
+    }
   }
 
   // Follow the power source. The timer only runs between a change and its 10 s.

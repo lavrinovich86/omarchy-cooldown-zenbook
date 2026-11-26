@@ -11,10 +11,12 @@
 //   refresh    0 | Hz                  0 = leave the display alone
 //   kbd        "" | "off" | "low" | "med" | "high"    "" = leave alone
 //   brightness -1 | 5..100             panel percent, -1 = leave alone
-//   squeeze    true | false            runtime power tweaks (Wi-Fi, PCIe, PCI, audio, ...)
-//   tdp        0 | 8..28               CPU power limit in watts through RyzenAdj, 0 = firmware
-//   theme      true | false            switch to the battery (dark OLED) theme
-//   sleep      "" | "battery" | "balanced"   idle and sleep preset, "" = leave alone
+//   squeeze      true | false            runtime power tweaks (Wi-Fi, PCIe, PCI, audio, ...)
+//   tdp          0 | 8..28               CPU power limit in watts through RyzenAdj, 0 = firmware
+//   theme        true | false            switch to the battery (dark OLED) theme
+//   sleep        "" | "battery" | "balanced"   idle and sleep preset, "" = leave alone
+//   epp          "" | "power" | "balance_power" | "balance_performance" | "performance"
+//   noAnimations true | false            turn off Hyprland animations & blur
 // The battery charge limit is deliberately not part of a profile: it is a
 // battery-health choice, not a mode.
 
@@ -22,15 +24,16 @@ var FANS = ["auto", "max"]
 var PLATFORMS = ["Quiet", "Balanced", "Performance"]
 var KBDS = ["", "off", "low", "med", "high"]
 var SLEEPS = ["", "battery", "balanced"]
+var EPPS = ["", "power", "balance_power", "balance_performance", "performance"]
 var MAX_CUSTOM = 12
 var MAX_NAME = 24
 
 var BUILTIN = [
-  { id: "extreme",     fan: "auto", boost: false, cap: 0, platform: "Quiet",       refresh: 60,  kbd: "off", brightness: 30,  squeeze: true,  tdp: 10, theme: true,  sleep: "battery" },
-  { id: "saver",       fan: "auto", boost: false, cap: 0, platform: "Quiet",       refresh: 60,  kbd: "off", brightness: 40,  squeeze: false, tdp: 0,  theme: false, sleep: "" },
-  { id: "balanced",    fan: "auto", boost: true,  cap: 0, platform: "Balanced",    refresh: 120, kbd: "",    brightness: -1,  squeeze: false, tdp: 0,  theme: false, sleep: "" },
-  { id: "performance", fan: "auto", boost: true,  cap: 0, platform: "Performance", refresh: 120, kbd: "",    brightness: -1,  squeeze: false, tdp: 0,  theme: false, sleep: "" },
-  { id: "cooldown",    fan: "max",  boost: false, cap: 0, platform: "Quiet",       refresh: 60,  kbd: "",    brightness: -1,  squeeze: false, tdp: 0,  theme: false, sleep: "" }
+  { id: "extreme",     fan: "auto", boost: false, cap: 0, platform: "Quiet",       refresh: 60,  kbd: "off", brightness: 30,  squeeze: true,  tdp: 10, theme: true,  sleep: "battery", epp: "power",               noAnimations: true  },
+  { id: "saver",       fan: "auto", boost: false, cap: 0, platform: "Quiet",       refresh: 60,  kbd: "off", brightness: 40,  squeeze: false, tdp: 0,  theme: false, sleep: "",        epp: "power",               noAnimations: false },
+  { id: "balanced",    fan: "auto", boost: true,  cap: 0, platform: "Balanced",    refresh: 120, kbd: "",    brightness: -1,  squeeze: false, tdp: 0,  theme: false, sleep: "",        epp: "balance_performance", noAnimations: false },
+  { id: "performance", fan: "auto", boost: true,  cap: 0, platform: "Performance", refresh: 120, kbd: "",    brightness: -1,  squeeze: false, tdp: 0,  theme: false, sleep: "",        epp: "performance",         noAnimations: false },
+  { id: "cooldown",    fan: "max",  boost: false, cap: 0, platform: "Quiet",       refresh: 60,  kbd: "",    brightness: -1,  squeeze: false, tdp: 0,  theme: false, sleep: "",        epp: "power",               noAnimations: false }
 ]
 
 function clampInt(v, lo, hi, fallback) {
@@ -46,9 +49,9 @@ function pick(list, v, fallback) {
 // Strips control and markup characters and trims. Returns "" for an unusable name.
 function cleanName(raw) {
   var s = String(raw === undefined || raw === null ? "" : raw)
-  // Control characters and markup characters become spaces: names reach kit
-  // components whose text format this plugin cannot set.
-  s = s.replace(/[\u0000-\u001f\u007f<>&"]/g, " ").replace(/\s+/g, " ").trim()
+  // Control, markup and format characters become spaces: names reach kit
+  // components and string templates.
+  s = s.replace(/[\u0000-\u001f\u007f<>&"%]/g, " ").replace(/\s+/g, " ").trim()
   return s.substring(0, MAX_NAME).trim()
 }
 
@@ -74,7 +77,9 @@ function sanitize(p) {
     squeeze: p.squeeze === true,
     tdp: tdp,
     theme: p.theme === true,
-    sleep: pick(SLEEPS, p.sleep, "")
+    sleep: pick(SLEEPS, p.sleep, ""),
+    epp: pick(EPPS, p.epp, ""),
+    noAnimations: p.noAnimations === true
   }
 }
 
@@ -186,22 +191,29 @@ function serializeState(s) {
 
 // True when the live settings no longer match the profile. Fields a profile
 // leaves alone are ignored.
-//   live: { fan, boost, capKhz, platform, refresh, kbd, brightness }
+//   live: { fan, boost, capKhz, platform, onBattery, refresh, kbd, brightness }
 function differs(p, live) {
   if (!p || !live) return false
   if (live.fan !== undefined && p.fan !== live.fan) return true
   if (live.boost !== undefined && p.boost !== live.boost) return true
-  if (live.capKhz !== undefined && live.boost && (p.cap > 0) !== (live.capKhz > 0)) return true
-  if (live.platform && String(live.platform).toLowerCase() !== p.platform.toLowerCase()) return true
+  if (live.capKhz !== undefined && live.boost) {
+    if ((p.cap > 0) !== (live.capKhz > 0)) return true
+    if (p.cap > 0 && Math.abs(p.cap - live.capKhz) > 50000) return true
+  }
+  var wantPlatform = live.onBattery === true ? batteryPlatform(p.platform) : p.platform
+  if (live.platform && String(live.platform).toLowerCase() !== wantPlatform.toLowerCase()) return true
   if (p.refresh > 0 && live.refresh > 0 && p.refresh !== live.refresh) return true
   if (p.kbd !== "" && live.kbd && p.kbd !== live.kbd) return true
   if (p.brightness >= 0 && live.brightness >= 0 && Math.abs(p.brightness - live.brightness) > 3) return true
+  if (p.epp && live.epp && p.epp !== live.epp) return true
   return false
 }
 
 // The helper arguments for the root part of a profile.
 function helperArgs(p) {
-  return ["apply", p.fan, p.boost ? "on" : "off", p.cap > 0 ? String(p.cap) : "reset"]
+  var args = ["apply", p.fan, p.boost ? "on" : "off", p.cap > 0 ? String(p.cap) : "reset"]
+  if (p.epp) args.push(p.epp)
+  return args
 }
 
 // asusd keeps a separate profile for AC and for battery. Performance on

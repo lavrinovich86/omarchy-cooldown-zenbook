@@ -126,7 +126,7 @@ Item {
     if (queuedJob) {
       var next = queuedJob
       queuedJob = null
-      startJob(next)
+      Qt.callLater(function() { engine.startJob(next) })
     }
   }
 
@@ -367,17 +367,19 @@ Item {
     onFinished: function(code, out, err) {
       if (engine.phase === "refresh") {
         // A failed refresh is harmless: Sandman's file watcher also sees the change.
-        engine.verifyNow()
+        Qt.callLater(engine.verifyNow)
         return
       }
       if (code !== 0) {
-        engine.fail("err.step", engine.firstLine(err) !== "" ? engine.firstLine(err) : engine.firstLine(out))
+        var detail = engine.firstLine(err) !== "" ? engine.firstLine(err) : engine.firstLine(out)
+        Qt.callLater(function() { engine.fail("err.step", detail) })
         return
       }
       var st = engine.steps[engine.stepIndex]
       if (st.type === "ipc") {
         if (String(out).trim() !== "true") {
-          engine.fail("err.step", engine.firstLine(out))
+          var ipcDetail = engine.firstLine(out)
+          Qt.callLater(function() { engine.fail("err.step", ipcDetail) })
           return
         }
         // Sandman is busy (it may be waiting for the authorization dialog).
@@ -386,7 +388,7 @@ Item {
         return
       }
       engine.stepIndex++
-      engine.runNextStep()
+      Qt.callLater(engine.runNextStep)
     }
   }
 

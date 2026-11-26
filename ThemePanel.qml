@@ -30,6 +30,15 @@ Column {
   readonly property string darkestName: Theme.darkest(ranked)
 
   function t(key) { return host.i18n.t(key) }
+  function fmt(tmpl, a, b) {
+    var args = [a, b]
+    return String(tmpl).replace(/%([12])/g, function(_, n) {
+      var v = args[parseInt(n, 10) - 1]
+      return v === undefined ? ("%" + n) : String(v)
+    })
+  }
+  onSaverChanged: if (themeDrop) themeDrop.value = saver
+  onRowsChanged: if (themeDrop) themeDrop.value = saver
 
   function bgOf(name) {
     var e = Theme.find(ranked, name)
@@ -67,8 +76,13 @@ Column {
     id: scanProc
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: panel.applyScan(text) }
   }
-  // After a manual apply or restore, show the new current theme.
-  Timer { id: rescan; interval: 4000; onTriggered: panel.scanNow() }
+  // Rescan as soon as ThemeEngine finishes a switch (however long it took).
+  Connections {
+    target: panel.engine
+    function onBusyChanged() {
+      if (panel.engine && !panel.engine.busy && panel.shown) panel.scanNow()
+    }
+  }
 
   PanelSectionHeader { width: parent.width; text: panel.t("theme.title").toUpperCase() }
 
@@ -77,10 +91,11 @@ Column {
   PLabel {
     width: parent.width
     visible: panel.current !== ""
-    text: panel.t("theme.current").arg(panel.current).arg(panel.bgOf(panel.current))
+    text: panel.fmt(panel.t("theme.current"), panel.current, panel.bgOf(panel.current))
   }
 
   Dropdown {
+    id: themeDrop
     width: parent.width
     label: panel.t("theme.saver")
     options: panel.rows
@@ -117,14 +132,14 @@ Column {
       text: panel.t("theme.apply")
       bordered: true
       focusable: false
-      onClicked: { panel.host.userAction(); panel.engine.applySaver(); rescan.restart() }
+      onClicked: { panel.host.userAction(); panel.engine.applySaver() }
     }
     Button {
       text: panel.t("theme.restore")
       bordered: true
       focusable: false
       visible: panel.active
-      onClicked: { panel.host.userAction(); panel.engine.restore(); rescan.restart() }
+      onClicked: { panel.host.userAction(); panel.engine.restore() }
     }
   }
 

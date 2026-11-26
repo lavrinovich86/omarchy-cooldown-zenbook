@@ -52,5 +52,5 @@ echo "Fan before: $before rpm, with Max: $during rpm, mode now: $(cat "$hw/pwm1_
 if (( during > before + 300 )); then
   echo "RESULT: fan Max works."
 else
-  echo "RESULT: the fan did not clearly speed up. Tell Claude these numbers."
+  echo "RESULT: the fan did not clearly speed up. Check the numbers above."
 fi

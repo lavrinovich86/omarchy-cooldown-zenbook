@@ -10,7 +10,9 @@
 #   fan auto|max                  asus fan mode: auto = 2, max = 0 (full speed)
 #   boost on|off                  CPU turbo boost
 #   maxfreq <kHz>|reset           cap the CPU max frequency on every policy
-#   apply <fan> <boost> <maxfreq> all three in one call; "-" skips a field
+#   epp <preference>              AMD P-State energy_performance_preference
+#                                 (power | balance_power | balance_performance | performance)
+#   apply <fan> <boost> <maxfreq> [epp]  all in one call; "-" skips a field
 #   tune <knob> on|off            one power knob: on = save power, off = restore
 #                                 knobs: wifi aspm pci audio nmi writeback gpu
 #   tune all on|off               every knob except gpu
@@ -29,8 +31,9 @@ export PATH=/usr/bin:/bin
 IFS=$' \t\n'
 umask 077
 
-readonly VERSION=3
+readonly VERSION=5
 # Roots. test-helper.sh rewrites every `readonly NAME=/...` line to a fake tree.
+readonly DMI_PRODUCT_FILE=/sys/class/dmi/id/product_name
 readonly CPUFREQ=/sys/devices/system/cpu/cpufreq
 readonly HWMON=/sys/class/hwmon
 readonly NET=/sys/class/net
@@ -111,6 +114,24 @@ do_maxfreq() {
     fi
     echo "$target" > "$p/scaling_max_freq"
   done
+}
+
+do_epp() {
+  local pref=$1 p avail wrote=0
+  case $pref in
+    power|balance_power|balance_performance|performance) ;;
+    *) die "epp needs: power | balance_power | balance_performance | performance" ;;
+  esac
+  for p in "$CPUFREQ"/policy*; do
+    [[ -w $p/energy_performance_preference ]] || continue
+    if [[ -r $p/energy_performance_available_preferences ]]; then
+      read -r avail < "$p/energy_performance_available_preferences" || avail=""
+      [[ " $avail " == *" $pref "* ]] || die "epp: $pref is not supported here"
+    fi
+    echo "$pref" > "$p/energy_performance_preference"
+    wrote=1
+  done
+  (( wrote )) || die "epp is not writable here"
 }
 
 # ---- Small file helpers ---------------------------------------------------
@@ -612,7 +633,7 @@ verb=${1:-}
 # Built for one laptop: ASUS Zenbook 14 UM3406KA. Refuse everything else except
 # the version query, so a copy on another machine cannot write to its hardware.
 if [[ $verb != version ]]; then
-  read -r DMI_PRODUCT < /sys/class/dmi/id/product_name 2>/dev/null || DMI_PRODUCT=""
+  read -r DMI_PRODUCT < "$DMI_PRODUCT_FILE" 2>/dev/null || DMI_PRODUCT=""
   [[ $DMI_PRODUCT == *UM3406KA* ]] || die "this helper only works on the ASUS Zenbook 14 UM3406KA"
 fi
 case $verb in
@@ -621,8 +642,9 @@ case $verb in
   fan)     [[ $# -eq 2 ]] || die "fan needs one argument";     do_fan "$2" ;;
   boost)   [[ $# -eq 2 ]] || die "boost needs one argument";   do_boost "$2" ;;
   maxfreq) [[ $# -eq 2 ]] || die "maxfreq needs one argument"; do_maxfreq "$2" ;;
+  epp)     [[ $# -eq 2 ]] || die "epp needs one argument";     do_epp "$2" ;;
   apply)
-    [[ $# -eq 4 ]] || die "apply needs: <fan> <boost> <maxfreq>"
+    [[ $# -eq 4 || $# -eq 5 ]] || die "apply needs: <fan> <boost> <maxfreq> [epp]"
     # Validate every field before changing anything, so a bad value cannot
     # leave the machine half-applied.
     case $2 in -|auto|max) ;; *) die "fan needs: auto | max | -" ;; esac
@@ -631,9 +653,13 @@ case $verb in
       [[ $4 =~ ^[1-9][0-9]{6,7}$ ]] || die "maxfreq needs: <kHz> | reset | -"
       (( 10#$4 >= FLOOR_KHZ )) || die "maxfreq below floor ($FLOOR_KHZ kHz)"
     fi
+    if [[ $# -eq 5 ]]; then
+      case $5 in -|power|balance_power|balance_performance|performance) ;; *) die "epp needs: power | balance_power | balance_performance | performance | -" ;; esac
+    fi
     # Order matters: boost first, so a cap is clamped against the right ceiling.
     [[ $3 == - ]] || do_boost "$3"
     [[ $4 == - ]] || do_maxfreq "$4"
+    if [[ $# -eq 5 && $5 != - ]]; then do_epp "$5"; fi
     [[ $2 == - ]] || do_fan "$2"
     ;;
   tune)
@@ -652,5 +678,5 @@ case $verb in
       *)     die "tdp needs: set <watts> | reset | release" ;;
     esac
     ;;
-  *) die "usage: version | check | fan | boost | maxfreq | apply | tune | tdp" ;;
+  *) die "usage: version | check | fan | boost | maxfreq | epp | apply | tune | tdp" ;;
 esac
